@@ -40,7 +40,6 @@ export default function PublicQuotePage() {
   const [attachmentPages, setAttachmentPages] = useState<QuoteAttachmentPage[]>([]);
   const [contractSections, setContractSections] = useState<{ title: string; clauses: { num: number; text: string }[] }[]>(CONTRACT_SECTIONS);
   const [clientContact, setClientContact] = useState<{ name: string; phone: string; email: string } | null>(null);
-  const [costCurrency, setCostCurrency] = useState<string | null>(null);
   const [customerTaxId, setCustomerTaxId] = useState<string | null>(null);
   const [expired, setExpired] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -98,13 +97,6 @@ export default function PublicQuotePage() {
         // ח.פ. was frozen into the snapshot on issue (anon can't read clients).
         if (s.tax_id) setCustomerTaxId(s.tax_id);
       }
-
-      // Price-peg currency via a SECURITY DEFINER RPC (returns only the code,
-      // never cost prices).
-      try {
-        const { data: cur } = await supabase.rpc('shared_quote_peg_currency', { p_token: token });
-        if (cur) setCostCurrency(cur as string);
-      } catch {}
 
       // Render quote attachments (images + PDFs) as document pages.
       if (allAtts.length > 0) {
@@ -199,7 +191,6 @@ export default function PublicQuotePage() {
         project={project}
         clientContact={clientContact}
         contractSections={contractSections}
-        costCurrency={costCurrency}
         customerTaxId={customerTaxId}
         attachmentPages={attachmentPages}
         attachments={attachments}

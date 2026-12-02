@@ -36,7 +36,6 @@ export interface QuoteDocumentData {
   project: any;
   clientContact: { name: string; phone: string; email: string } | null;
   contractSections: QuoteContractSection[];
-  costCurrency: string | null;
   attachmentPages: QuoteAttachmentPage[];
   /** Raw attachment rows — used only to list non-image files by name. */
   attachments?: any[];
@@ -50,14 +49,6 @@ export interface QuoteDocumentHandle {
 }
 
 const A4_W = 794; // 210mm at 96dpi — the fixed on-screen/PDF page width
-
-function currencyPegNote(currency: string | null | undefined): string | null {
-  const c = (currency || '').toUpperCase();
-  if (c === 'USD') return 'המחירים בהצעה זו צמודים לשער הדולר האמריקאי (USD) של בנק ישראל.';
-  if (c === 'EUR') return 'המחירים בהצעה זו צמודים לשער האירו (EUR) של בנק ישראל.';
-  if (c === 'GBP') return 'המחירים בהצעה זו צמודים לשער הליש"ט (GBP) של בנק ישראל.';
-  return null;
-}
 
 function fmtSn(sn: string) {
   if (!sn) return '';
@@ -90,7 +81,7 @@ function FooterInfo() {
 }
 
 const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(function QuoteDocument(
-  { quote, items, project, clientContact, contractSections, costCurrency, attachmentPages, attachments = [], customerTaxId },
+  { quote, items, project, clientContact, contractSections, attachmentPages, attachments = [], customerTaxId },
   ref,
 ) {
   const [measuredPages, setMeasuredPages] = useState<any[] | null>(null);
@@ -172,7 +163,7 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
     if (fonts?.ready) fonts.ready.then(() => requestAnimationFrame(measure));
     else requestAnimationFrame(measure);
     return () => { cancelled = true; };
-  }, [items, attachmentPages, quote, contractSections, costCurrency]);
+  }, [items, attachmentPages, quote, contractSections]);
 
   // Recompute the fit-to-width scale AND the placeholder height it needs, so the
   // scaled document occupies its real (reduced) space in flow — nothing above it
@@ -192,7 +183,7 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
     const fonts = (document as any).fonts;
     if (fonts?.ready) fonts.ready.then(recompute);
     return () => { window.removeEventListener('resize', recompute); clearTimeout(t1); clearTimeout(t2); };
-  }, [measuredPages, items, attachmentPages, contractSections, costCurrency, quote]);
+  }, [measuredPages, items, attachmentPages, contractSections, quote]);
 
   async function generatePdfBase64(): Promise<string | null> {
     const html2canvas = (await import('html2canvas')).default;
@@ -336,11 +327,10 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
   // pay row (not as its own full-width block), so it adds only its rows to the
   // page height and doesn't push the declaration onto an extra page.
   // A foreign-currency quote drops the VAT row entirely (export sale), so the
-  // notes carry the VAT statement instead — without the exchange-rate sentence.
-  // The peg note is for ILS prices tracking a rate, so it stays on ILS quotes.
-  const currencyNote = isForeign
-    ? 'המחירים בהצעה זו אינם כוללים מע"מ.'
-    : currencyPegNote(costCurrency);
+  // notes carry the VAT statement instead. The currency-peg sentence of an ILS
+  // quote is NOT appended here — it lives inside the editable legal notes
+  // (quotes.disclaimer_text, see lib/disclaimers.ts:withCurrencyPegNote).
+  const currencyNote = isForeign ? 'המחירים בהצעה זו אינם כוללים מע"מ.' : null;
   const hasNotes = Boolean(quote.disclaimer_text || currencyNote);
   // One two-column block: right = payment terms + notes, left = delivery time +
   // attached specs/drawings. Estimated height = the taller column (half-width
@@ -352,7 +342,7 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
     const left = (quote.delivery_time ? colText(quote.delivery_time) + 5 : 0) + (nonImgAtts.length ? 12 + nonImgAtts.length * 5 : 0);
     trailing.push({ kind: 'summary', key: 'pay', h: Math.max(right, left, 20) });
   }
-  trailing.push({ kind: 'summary', key: 'doc', h: 22 });
+  trailing.push({ kind: 'summary', key: 'doc', h: 16 });
   trailing.push({ kind: 'ctitle', h: 18 });
   contractSections.forEach((s) => {
     trailing.push({ kind: 'cblock', b: { type: 'heading', title: s.title }, h: 10 });
@@ -631,7 +621,7 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
       <div key="doc" className="mb-5 bg-neutral-50 border border-line-subtle rounded px-4 py-3">
         <p className="text-xs text-content-body leading-relaxed">
           <span className="font-bold">הצהרת מסמכים: </span>
-          הסכם זה כולל את כל המסמכים שצורפו להצעה זו — סקר חוזה, שרטוטים ומפרטים טכניים, ותנאי הסכם — כולם מהווים יחד מסמך מחייב אחד ובלתי נפרד.
+          הסכם זה כולל את כל המסמכים שצורפו להצעה זו — כולם מהווים יחד מסמך מחייב אחד ובלתי נפרד.
         </p>
       </div>
     ),

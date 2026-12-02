@@ -51,7 +51,6 @@ export default function QuotePreviewPage() {
   const [sendingLink, setSendingLink] = useState(false);
   const [sendingWa, setSendingWa] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'working' | 'done'>('idle');
-  const [costCurrency, setCostCurrency] = useState<string | null>(null);
   const [customerTaxId, setCustomerTaxId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -91,19 +90,6 @@ export default function QuotePreviewPage() {
           if (tpl?.content && Array.isArray(tpl.content) && tpl.content.length > 0) setContractSections(tpl.content);
         }
       } catch (e) { console.error('[contract terms] resolve failed', e); }
-
-      try {
-        if (q?.cost_input_id) {
-          const { data: ci } = await supabase.from('cost_inputs').select('currency').eq('id', q.cost_input_id).single();
-          let eff = ci?.currency || null;
-          if (!eff || eff === 'ILS') {
-            const { data: citems } = await supabase.from('cost_input_items').select('original_currency, original_price').eq('cost_input_id', q.cost_input_id);
-            const forex = (citems || []).find((i: any) => i.original_currency && i.original_currency !== 'ILS' && parseFloat(i.original_price) > 0);
-            if (forex) eff = forex.original_currency;
-          }
-          if (eff) setCostCurrency(eff);
-        }
-      } catch {}
 
       let linkedDrawings: any[] = [];
       const drawingIds = (qd || []).map((r: any) => r.attachment_id);
@@ -358,7 +344,6 @@ export default function QuotePreviewPage() {
         project={project}
         clientContact={clientContact}
         contractSections={contractSections}
-        costCurrency={costCurrency}
         customerTaxId={customerTaxId}
         attachmentPages={attachmentPages}
         attachments={attachments}
