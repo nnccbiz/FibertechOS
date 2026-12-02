@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { formatILS } from '@/lib/revenue';
 import Icon from '@/components/ui/Icon';
@@ -42,7 +41,6 @@ function agingStyle(days: number): string {
 
 export default function OpenQuotesWidget() {
   const supabase = createClient();
-  const router = useRouter();
   const [quotes, setQuotes] = useState<any[]>([]);
   const [views, setViews] = useState<Record<string, { count: number; last: string }>>({});
   const [loading, setLoading] = useState(true);
@@ -148,9 +146,13 @@ export default function OpenQuotesWidget() {
                       </div>
                     </td>
                     <td className="py-2 text-content-body">
-                      <button onClick={() => router.push(`/projects/${q.project_id}`)} className="hover:text-primary hover:underline text-right">
-                        {q.projects?.name || '—'}
-                      </button>
+                      {q.project_id ? (
+                        <a href={`/projects/${q.project_id}`} target="_blank" rel="noopener noreferrer" className="hover:text-primary hover:underline text-right">
+                          {q.projects?.name || '—'}
+                        </a>
+                      ) : (
+                        <span>{q.projects?.name || '—'}</span>
+                      )}
                     </td>
                     <td className="py-2 text-content-body">{q.client_name || '—'}</td>
                     <td className="py-2 text-content-muted whitespace-nowrap">
@@ -175,7 +177,7 @@ export default function OpenQuotesWidget() {
                     </td>
                     <td className="py-2 text-left whitespace-nowrap">
                       {q.project_id && (
-                        <button onClick={() => router.push(`/projects/${q.project_id}/quote/${q.id}`)} className="text-[12px] text-primary hover:underline">פתח ↗</button>
+                        <a href={`/projects/${q.project_id}/quote/${q.id}`} target="_blank" rel="noopener noreferrer" className="text-[12px] text-primary hover:underline">פתח ↗</a>
                       )}
                     </td>
                   </tr>
