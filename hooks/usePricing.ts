@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { fetchExchangeRate, type ExchangeRateInfo } from '@/lib/exchange-rate';
-import { DISCLAIMER_TEMPLATES } from '@/lib/disclaimers';
+import { DISCLAIMER_TEMPLATES, withCurrencyPegNote } from '@/lib/disclaimers';
 import { CONTRACT_SECTIONS } from '@/lib/contract-terms';
 import { calcCostPerMeter, calcRokerCostPerMeter, calcSellingPrice, effectiveCurrency, isLengthBased } from '@/lib/pricing';
 import { parseExcelBOQ } from '@/lib/boq-parser';
@@ -818,11 +818,19 @@ export function usePricing(projectId: string): UsePricingReturn {
     return version != null ? `${base}-V${String(version).padStart(2, '0')}` : base;
   }
 
+  // Effective currency of a cost input (header, else the items' original currency) —
+  // drives the currency-peg bullet in the quote's legal notes.
+  function costInputCurrency(costInputId: string | null | undefined): string {
+    if (!costInputId) return 'ILS';
+    const ci = costInputs.find((c) => c.id === costInputId);
+    return effectiveCurrency(ci, costInputItems[costInputId] || []);
+  }
+
   async function createQuote() {
     if (!newQuote.client_name.trim()) return;
     const existingCount = quotes.filter((q) => q.status !== 'cancelled').length;
     const num = buildDocNumber('HM', existingCount + 1);
-    const disclaimer = DISCLAIMER_TEMPLATES[newQuote.disclaimer_type]?.text || '';
+    const disclaimer = withCurrencyPegNote(DISCLAIMER_TEMPLATES[newQuote.disclaimer_type]?.text || '', costInputCurrency(newQuote.cost_input_id));
     const oh = newQuote.cost_source === 'internal' ? 0 : (newQuote.default_overheads_pct ?? 17);
     const pr = newQuote.default_profit_pct ?? 25;
 
@@ -1151,13 +1159,16 @@ export function usePricing(projectId: string): UsePricingReturn {
     });
     if (rpcErr) { alert(`שגיאה בהחלפת הפריטים: ${rpcErr.message}`); return; }
 
+    // The new pricing may be pegged to a foreign rate — make sure the legal
+    // notes carry the peg bullet (added once; the user can still delete it).
+    const disclaimerText = withCurrencyPegNote(quote?.disclaimer_text, effectiveCurrency(costInputs.find((c) => c.id === value), srcItems));
     await supabase.from('quotes').update({
-      cost_input_id: value, total_cost: totalCost, total_amount: totalAmount, updated_at: new Date().toISOString(),
+      cost_input_id: value, total_cost: totalCost, total_amount: totalAmount, disclaimer_text: disclaimerText, updated_at: new Date().toISOString(),
     }).eq('id', quoteId);
 
     const { data: reloaded } = await supabase.from('quote_items').select('*').eq('quote_id', quoteId).order('sort_order');
     setQuoteItems((prev) => ({ ...prev, [quoteId]: reloaded || [] }));
-    setQuotes((prev) => prev.map((q) => q.id === quoteId ? { ...q, cost_input_id: value, total_cost: totalCost, total_amount: totalAmount } : q));
+    setQuotes((prev) => prev.map((q) => q.id === quoteId ? { ...q, cost_input_id: value, total_cost: totalCost, total_amount: totalAmount, disclaimer_text: disclaimerText } : q));
     if (editingQuote === quoteId) setEditingQuote(null); // exit any in-progress edit so the new items show
   }
 
@@ -1494,7 +1505,7 @@ export function usePricing(projectId: string): UsePricingReturn {
   async function refreshDisclaimer(quoteId: string) {
     const q = quotes.find((x) => x.id === quoteId);
     if (!q) return;
-    const newText = DISCLAIMER_TEMPLATES[q.disclaimer_type]?.text || '';
+    const newText = withCurrencyPegNote(DISCLAIMER_TEMPLATES[q.disclaimer_type]?.text || '', costInputCurrency(q.cost_input_id));
     await supabase.from('quotes').update({ disclaimer_text: newText, updated_at: new Date().toISOString() }).eq('id', quoteId);
     setQuotes((prev) => prev.map((x) => x.id === quoteId ? { ...x, disclaimer_text: newText } : x));
   }
