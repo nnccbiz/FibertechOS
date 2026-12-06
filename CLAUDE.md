@@ -249,6 +249,8 @@ FibertechOS/
 - A4 preview with drawings. PDF generation via jspdf + html2canvas. Email via .eml file with PDF attachment.
 - Quote date in the printed header/footer: drafts → today (fresh each render, since prices are pegged to today's FX); sent/signed → `quote.sent_at` (frozen on issue, falls back to `updated_at` for legacy quotes). **Fixed (2026-06-14, #6)**: `sent_at` is stamped once in `updateQuoteStatus`, so the printed date no longer drifts when back-office fields change.
 
+- **ISO document control (2026-12-06)**: the quote is controlled form **B-76**. Every page footer of `QuoteDocument` (incl. attached drawing/spec pages, via the shared `PageMeta`) prints "טופס B-76 | מהדורה N | date | מחליף מהדורה N-1 מיום date". The edition is picked by the **quote's date** (`sent_at` for issued quotes, today for drafts), so a quote issued under edition 54 keeps printing 54. **New edition = append one row to `QUOTE_FORM_EDITIONS` in `lib/doc-control.ts`** (no DB). Edition 54 = 25.02.2026 (replaced 15.12.2024), edition 55 = 06.12.2026. The PO document carries no form number (by decision).
+
 ### Navigation (restructured 2026-07-22)
 - **8 nav items** (down from 12): בקרה · פרויקטים · לקוחות · **לוגיסטיקה** · **כספים** · ייצור · טפסים · הגדרות.
 - **Domain items with tabs**: `lib/nav.ts` is the single source (`NAV_ITEMS`, `LOGISTICS_TABS`, `FINANCE_TABS`) for Sidebar, BottomNav and the `SectionTabs` strip rendered at the top of each domain page. לוגיסטיקה = רכש (/procurement) · יבוא (/import) · תעודות משלוח (/deliveries) · מלאי (/inventory) · ספקים (/suppliers). כספים = חשבוניות וגבייה (/finance/collections) · תשלומים לספקים · דוחות ותזרים (last two are placeholders).
