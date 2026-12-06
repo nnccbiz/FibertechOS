@@ -20,6 +20,7 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { parsePipeSpec, isLengthBased } from '@/lib/pricing';
 import { CURRENCY_SYMBOLS } from '@/lib/exchange-rate';
+import { quoteFormLabel } from '@/lib/doc-control';
 
 type CBlock = { type: 'heading' | 'clause'; title?: string; clause?: { num: number; text: string } };
 
@@ -278,6 +279,8 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
     ? new Date()
     : new Date(quote.sent_at || quote.updated_at || Date.now());
   const quoteDate = quoteDateSource.toLocaleDateString('he-IL');
+  // ISO document control: form B-76 + the edition in force on the quote's date.
+  const formLabel = quoteFormLabel(quoteDateSource);
   const validUntil = quote.valid_until ? new Date(quote.valid_until).toLocaleDateString('he-IL') : '';
   const hasAnyDiscount = items.some((i) => (parseFloat(i.discount_pct) || 0) > 0);
 
@@ -398,6 +401,7 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
           מס׳ הצעה: <span className="font-semibold">{quote.quote_number}</span>
           {quoteDate && <> &nbsp;|&nbsp; תאריך: <span className="font-semibold">{quoteDate}</span></>}
         </span>
+        <span className="text-[9px] text-content-muted whitespace-nowrap">{formLabel}</span>
         <span className="text-[9px] font-semibold text-navy-700">
           עמוד {pageNum} מתוך {totalPages}
         </span>
