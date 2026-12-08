@@ -34,9 +34,17 @@ export default async function UsersPage() {
             <h1 className="text-2xl font-bold text-content-strong"><Icon name="team" size={24} /> ניהול משתמשים</h1>
             <p className="text-[13px] text-neutral-400">{members?.length || 0} משתמשים</p>
           </div>
-          <Link href="/settings/requests" className="text-sm text-primary hover:underline">
-            בקשות ממתינות ←
-          </Link>
+          <div className="flex items-center gap-4">
+            <Link href="/settings/spec-library" className="text-sm text-primary hover:underline">
+              מאגר מפרטים טכניים
+            </Link>
+            <Link href="/settings/contract-templates" className="text-sm text-primary hover:underline">
+              תבניות תנאי הסכם
+            </Link>
+            <Link href="/settings/requests" className="text-sm text-primary hover:underline">
+              בקשות ממתינות ←
+            </Link>
+          </div>
         </div>
       </header>
 

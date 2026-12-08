@@ -9,6 +9,8 @@ import { calcCostPerMeter, calcRokerCostPerMeter, calcSellingPrice, effectiveCur
 import { parseExcelBOQ } from '@/lib/boq-parser';
 import { safeExt } from '@/lib/dropped-files';
 import { applyFieldWorks } from '@/lib/field-works-terms';
+import { matchQuoteItems, specTargetKeys, type SpecLibraryRow } from '@/lib/spec-library';
+import { useToast } from '@/components/ui/Toast';
 
 // Default payment terms, pre-filled on new records and editable everywhere.
 export const DEFAULT_COST_PAYMENT_TERMS = 'שוטף 30% מקדמה, יתרה 60 יום לאחר מועד הפקת החשבונית.';
@@ -105,6 +107,9 @@ export interface UsePricingReturn {
   refreshCustomers: () => Promise<void>;
   addCustomerContact: (customerId: string, c: { name: string; role?: string; phone?: string; email?: string }) => Promise<any | null>;
   toggleQuoteDrawing: (quoteId: string, attachmentId: string) => Promise<void>;
+  specLibrary: SpecLibraryRow[];
+  autoAttachSpecs: (quoteId: string, items: any[], onlyKeys?: Set<string>) => Promise<void>;
+  uploadQuoteSpec: (quoteId: string, file: File) => Promise<boolean>;
   contacts: any[];
   customers: any[];
   customerContacts: any[];
@@ -160,6 +165,8 @@ export function usePricing(projectId: string): UsePricingReturn {
   const [projectDrawings, setProjectDrawings] = useState<any[]>([]);
   const [pipeSpecs, setPipeSpecs] = useState<any[]>([]);
   const [quoteDrawings, setQuoteDrawings] = useState<Record<string, string[]>>({});
+  const [specLibrary, setSpecLibrary] = useState<SpecLibraryRow[]>([]);
+  const toast = useToast();
   const [uploadingFile, setUploadingFile] = useState(false);
   const [projectNumber, setProjectNumber] = useState<number | null>(null);
 
@@ -194,7 +201,7 @@ export function usePricing(projectId: string): UsePricingReturn {
   }, [projectId]);
 
   async function loadPricingData() {
-    const [quotesRes, costRes, ordersRes, projRes, contactsRes, customersRes, drawingsRes, custContactsRes, tplRes, specsRes] = await Promise.all([
+    const [quotesRes, costRes, ordersRes, projRes, contactsRes, customersRes, drawingsRes, custContactsRes, tplRes, specsRes, libRes] = await Promise.all([
       supabase.from('quotes').select('*').eq('project_id', projectId).order('created_at', { ascending: false }),
       supabase.from('cost_inputs').select('*').eq('project_id', projectId).order('created_at', { ascending: false }),
       supabase.from('orders').select('*').eq('project_id', projectId).order('created_at', { ascending: false }),
@@ -205,6 +212,7 @@ export function usePricing(projectId: string): UsePricingReturn {
       supabase.from('client_contacts').select('id, client_id, name, role, phone, email').order('created_at'),
       supabase.from('contract_term_templates').select('id, name, description, is_default').order('is_default', { ascending: false }).order('name'),
       supabase.from('pipe_specs').select('dn_mm, pressure_bar, stiffness_pascal').eq('project_id', projectId).order('dn_mm'),
+      supabase.from('spec_library').select('*').eq('active', true),
     ]);
     if (projRes.data?.project_number) setProjectNumber(projRes.data.project_number);
     setContractTemplates(tplRes.data || []);
@@ -213,6 +221,7 @@ export function usePricing(projectId: string): UsePricingReturn {
     setCustomerContacts(custContactsRes.data || []);
     setProjectDrawings(drawingsRes.data || []);
     setPipeSpecs(specsRes.data || []);
+    setSpecLibrary((libRes.data as SpecLibraryRow[]) || []);
 
     const qts = quotesRes.data || [];
     const costs = costRes.data || [];
@@ -284,6 +293,8 @@ export function usePricing(projectId: string): UsePricingReturn {
     if (!fileUrl) return;
     const { data: refs } = await supabase.from('attachments').select('id').eq('file_url', fileUrl).limit(1);
     if (refs && refs.length > 0) return; // still referenced elsewhere — keep the blob
+    const { data: libRefs } = await supabase.from('spec_library').select('id').eq('file_url', fileUrl).limit(1);
+    if (libRefs && libRefs.length > 0) return; // the spec library points at this blob
     const path = fileUrl.startsWith('http') ? (fileUrl.match(/project-files\/(.+)$/)?.[1] || fileUrl) : fileUrl;
     await supabase.storage.from('project-files').remove([path]);
   }
@@ -1204,6 +1215,8 @@ export function usePricing(projectId: string): UsePricingReturn {
     setQuoteItems((prev) => ({ ...prev, [quoteId]: reloaded || [] }));
     setQuotes((prev) => prev.map((q) => q.id === quoteId ? { ...q, cost_input_id: value, total_cost: totalCost, total_amount: totalAmount, disclaimer_text: disclaimerText } : q));
     if (editingQuote === quoteId) setEditingQuote(null); // exit any in-progress edit so the new items show
+    // Whole item set replaced → match every pipe spec against the library.
+    await autoAttachSpecs(quoteId, reloaded || []);
   }
 
   // Pick a contract-terms template for a quote. Clears any quote-specific
@@ -1282,6 +1295,82 @@ export function usePricing(projectId: string): UsePricingReturn {
     setCustomerContacts(cc || []);
   }
 
+  // Spec library → quote: attach the data sheet matching each pipe line
+  // (family + DN/OD + PN + SN) to a DRAFT quote. A library sheet becomes a
+  // project spec attachment (same storage object, no bytes copied) linked via
+  // quote_drawings — the exact path a hand-picked spec takes, so the PDF and the
+  // public share page need nothing special. `onlyKeys` limits the run to specs
+  // that just appeared in the quote, so a sheet the user unticked isn't forced
+  // back on every save.
+  async function autoAttachSpecs(quoteId: string, items: any[], onlyKeys?: Set<string>) {
+    const quote = quotes.find((x) => x.id === quoteId);
+    if (quote && quote.status !== 'draft') return;
+    if (onlyKeys && onlyKeys.size === 0) return;
+    const { matched, missing } = matchQuoteItems(items, specLibrary, onlyKeys);
+    if (!matched.length && !missing.length) return;
+
+    const [{ data: projAtts }, { data: links }] = await Promise.all([
+      supabase.from('attachments').select('id, file_name, file_url, drawing_number, file_type')
+        .eq('project_id', projectId).eq('entity_type', 'project').eq('file_type', 'spec'),
+      supabase.from('quote_drawings').select('attachment_id').eq('quote_id', quoteId),
+    ]);
+    const linked = new Set<string>((links || []).map((l: any) => l.attachment_id));
+    const newAtts: any[] = [];
+    const attached: string[] = [];
+    let failure = '';
+    for (const row of matched) {
+      let att: any = (projAtts || []).find((a: any) => a.file_url === row.file_url);
+      if (!att) {
+        const { data, error } = await supabase.from('attachments').insert({
+          entity_type: 'project', entity_id: projectId, project_id: projectId,
+          file_name: row.file_name, file_url: row.file_url, file_type: 'spec',
+        }).select('id, file_name, file_url, drawing_number, file_type').single();
+        if (error || !data) { failure = error?.message || 'insert failed'; continue; }
+        att = data;
+        newAtts.push(data);
+      }
+      if (linked.has(att.id)) continue;
+      const { error: linkErr } = await supabase.from('quote_drawings').insert({ quote_id: quoteId, attachment_id: att.id });
+      if (linkErr) { failure = linkErr.message; continue; }
+      linked.add(att.id);
+      attached.push(row.title || row.file_name);
+    }
+    if (newAtts.length) setProjectDrawings((prev) => [...prev, ...newAtts]);
+    setQuoteDrawings((prev) => ({ ...prev, [quoteId]: Array.from(linked) }));
+
+    if (attached.length) {
+      toast.show(`צורפו להצעה ${attached.length} מפרטים טכניים מהמאגר: ${attached.join(' · ')}`, { variant: 'success', duration: 6000 });
+    }
+    if (missing.length) {
+      toast.show(`אין במאגר מפרט טכני ל: ${missing.map((m) => m.label).join(' · ')}`, { variant: 'warning', duration: 8000 });
+    }
+    if (failure) toast.show(`צירוף מפרט מהמאגר נכשל: ${failure}`, { variant: 'danger', duration: 8000 });
+  }
+
+  // "מפרט משלי": upload a spec straight from the quote card — saved as a
+  // project spec (same path/shape as the project page's מפרטים tab) and linked
+  // to this quote. A library sheet the user doesn't want is just unticked.
+  async function uploadQuoteSpec(quoteId: string, file: File): Promise<boolean> {
+    const path = `${projectId}/specs/${Date.now()}.${safeExt(file)}`;
+    const { error: upErr } = await supabase.storage.from('project-files').upload(path, file, { contentType: file.type || 'application/octet-stream' });
+    if (upErr) { toast.show(`העלאת המפרט נכשלה: ${upErr.message}`, { variant: 'danger' }); return false; }
+    const { data: att, error: insErr } = await supabase.from('attachments').insert({
+      entity_type: 'project', entity_id: projectId, project_id: projectId,
+      file_name: file.name, file_url: path, file_type: 'spec', file_size_bytes: file.size,
+    }).select('id, file_name, file_url, drawing_number, file_type').single();
+    if (insErr || !att) {
+      await supabase.storage.from('project-files').remove([path]);
+      toast.show(`שמירת המפרט נכשלה: ${insErr?.message || ''}`, { variant: 'danger' });
+      return false;
+    }
+    setProjectDrawings((prev) => [...prev, att]);
+    const { error: linkErr } = await supabase.from('quote_drawings').insert({ quote_id: quoteId, attachment_id: att.id });
+    if (linkErr) { toast.show(`המפרט נשמר בפרויקט אך לא צורף להצעה: ${linkErr.message}`, { variant: 'warning' }); return true; }
+    setQuoteDrawings((prev) => ({ ...prev, [quoteId]: [...(prev[quoteId] || []), att.id] }));
+    toast.show(`המפרט "${file.name}" צורף להצעה`, { variant: 'success' });
+    return true;
+  }
+
   async function toggleQuoteDrawing(quoteId: string, attachmentId: string) {
     const current = quoteDrawings[quoteId] || [];
     const isOn = current.includes(attachmentId);
@@ -1299,34 +1388,37 @@ export function usePricing(projectId: string): UsePricingReturn {
     try {
       await supabase.from('quote_items').delete().eq('quote_id', quoteId);
       const valid = editingItems.filter((i) => i.product_name?.trim());
-      if (valid.length > 0) {
-        await supabase.from('quote_items').insert(valid.map((i, idx) => {
-          const spec = resolvePnSn(i.dn_size);
-          const hasPn = i.pn != null && i.pn !== '';
-          const hasSn = i.sn != null && i.sn !== '';
-          return {
-            quote_id: quoteId, product_name: i.product_name, dn_size: i.dn_size || null,
-            quantity: parseFloat(i.quantity) || 0, unit: i.unit || 'מטר',
-            cost_price: parseFloat(i.cost_price) || 0, overheads_pct: parseFloat(i.overheads_pct) || 0,
-            profit_pct: parseFloat(i.profit_pct) || 0, discount_pct: parseFloat(i.discount_pct) || 0,
-            unit_price: parseFloat(i.unit_price) || 0, total_price: parseFloat(i.total_price) || 0,
-            notes: i.notes || '',
-            pn: hasPn ? parseFloat(i.pn) : spec.pn,
-            sn: hasSn ? parseInt(i.sn) : spec.sn,
-            length_m: i.length_m != null && i.length_m !== '' ? parseFloat(i.length_m) : null,
-            sort_order: idx,
-            requires_production: !!i.requires_production,
-            production_input: i.requires_production ? (i.production_input || i.product_name || null) : null,
-            production_notes: i.requires_production ? (i.production_notes || null) : null,
-          };
-        }));
-      }
+      const prevSpecKeys = specTargetKeys(quoteItems[quoteId] || []);
+      const rows = valid.map((i, idx) => {
+        const spec = resolvePnSn(i.dn_size);
+        const hasPn = i.pn != null && i.pn !== '';
+        const hasSn = i.sn != null && i.sn !== '';
+        return {
+          quote_id: quoteId, product_name: i.product_name, dn_size: i.dn_size || null,
+          quantity: parseFloat(i.quantity) || 0, unit: i.unit || 'מטר',
+          cost_price: parseFloat(i.cost_price) || 0, overheads_pct: parseFloat(i.overheads_pct) || 0,
+          profit_pct: parseFloat(i.profit_pct) || 0, discount_pct: parseFloat(i.discount_pct) || 0,
+          unit_price: parseFloat(i.unit_price) || 0, total_price: parseFloat(i.total_price) || 0,
+          notes: i.notes || '',
+          pn: hasPn ? parseFloat(i.pn) : spec.pn,
+          sn: hasSn ? parseInt(i.sn) : spec.sn,
+          length_m: i.length_m != null && i.length_m !== '' ? parseFloat(i.length_m) : null,
+          sort_order: idx,
+          requires_production: !!i.requires_production,
+          production_input: i.requires_production ? (i.production_input || i.product_name || null) : null,
+          production_notes: i.requires_production ? (i.production_notes || null) : null,
+        };
+      });
+      if (rows.length > 0) await supabase.from('quote_items').insert(rows);
       const totalSell = valid.reduce((s, i) => s + (parseFloat(i.total_price) || 0), 0);
       const totalCost = valid.reduce((s, i) => s + ((parseFloat(i.cost_price) || 0) * (parseFloat(i.quantity) || 0)), 0);
       await supabase.from('quotes').update({ total_amount: totalSell, total_cost: totalCost, updated_at: new Date().toISOString() }).eq('id', quoteId);
       setQuotes((prev) => prev.map((q) => q.id === quoteId ? { ...q, total_amount: totalSell, total_cost: totalCost } : q));
       setQuoteItems((prev) => ({ ...prev, [quoteId]: valid }));
       setEditingQuote(null);
+      // New pipe specs in this save → attach their sheets from the library.
+      const newKeys = new Set(Array.from(specTargetKeys(rows)).filter((k) => !prevSpecKeys.has(k)));
+      await autoAttachSpecs(quoteId, rows, newKeys);
     } catch (err: any) {
       alert(`שגיאה: ${err.message}`);
     } finally {
@@ -1671,7 +1763,7 @@ export function usePricing(projectId: string): UsePricingReturn {
     startEditCostInput, cancelEditCostInput, setEditingCostItems,
     contacts, customers, customerContacts, refreshCustomers, addCustomerContact, assignQuoteContact,
     contractTemplates, setQuoteContractTemplate, setQuoteContractOverrides, toggleFieldWorksTerms, fetchTemplateContent, refreshContractTemplates, refreshProjectDrawings,
-    projectDrawings, pipeSpecs, resolvePnSn, quoteDrawings, toggleQuoteDrawing,
+    projectDrawings, pipeSpecs, resolvePnSn, quoteDrawings, toggleQuoteDrawing, specLibrary, autoAttachSpecs, uploadQuoteSpec,
     createQuote, duplicateQuote, startEditQuote, updateItem, bulkSetProfit, saveQuoteItems, setQuoteContact, setQuoteNotes, setQuoteCustomer, setQuoteCostInput,
     cancelEditQuote, updateQuoteStatus, deleteQuote, updateGlobalDiscount, updateDiscountAmount, setQuoteCurrency, refreshQuoteFxRate, refreshDisclaimer, updateDisclaimerText, updateDeliveryTime, updatePaymentTerms, setQuoteField, updateOrderStatus,
     addEditingItem, removeEditingItem, duplicateEditingItem, reorderEditingItems, addCostItem, removeCostItem, duplicateCostItem, reorderCostItems,

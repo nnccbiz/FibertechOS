@@ -1,0 +1,254 @@
+'use client';
+
+/**
+ * Technical-spec library (מאגר מפרטים טכניים). One row per data sheet, keyed by
+ * family + DN/OD + PN + SN — a draft quote auto-attaches the sheet matching
+ * each pipe line (lib/spec-library.ts). Cells are edited in place; a sheet is
+ * never deleted, only marked inactive (it may back attachments of issued
+ * quotes). Upload parses DN/OD/PN/SN from the file name for review.
+ * RLS: read with projects/marketing view, write with projects or settings edit.
+ */
+import { useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
+import { createClient } from '@/lib/supabase/client';
+import { usePermissions } from '@/lib/auth/permissions-context';
+import Icon from '@/components/ui/Icon';
+import EditableCell from '@/components/ui/EditableCell';
+import { safeExt } from '@/lib/dropped-files';
+import {
+  SPEC_FAMILY_LABELS, SPEC_MANUFACTURERS, parseSpecFileName, type SpecFamily, type SpecLibraryRow,
+} from '@/lib/spec-library';
+
+const FAMILY_OPTIONS = (Object.keys(SPEC_FAMILY_LABELS) as SpecFamily[]).map((f) => ({ value: f, label: SPEC_FAMILY_LABELS[f] }));
+const MANUFACTURER_OPTIONS = [{ value: '', label: '—' }, ...SPEC_MANUFACTURERS.map((m) => ({ value: m, label: m }))];
+const NUMERIC_FIELDS = new Set(['dn', 'od', 'pn', 'sn']);
+
+const norm = (s: any) => String(s ?? '').trim().toLowerCase();
+
+export default function SpecLibraryPage() {
+  const supabase = createClient();
+  const { canAccess } = usePermissions();
+  const canEdit = canAccess('projects', 'edit') || canAccess('settings', 'edit');
+  const [rows, setRows] = useState<SpecLibraryRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [q, setQ] = useState('');
+  const [showInactive, setShowInactive] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  async function load() {
+    const { data, error } = await supabase.from('spec_library').select('*');
+    if (error) alert('שגיאה בטעינת המאגר: ' + error.message);
+    setRows((data as SpecLibraryRow[]) || []);
+    setLoading(false);
+  }
+  useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+
+  const sorted = useMemo(() => {
+    const t = norm(q);
+    const famOrder = (f: string) => ['pipe', 'jacking_pipe', 'coupling', 'other'].indexOf(f);
+    return rows
+      .filter((r) => !t || [r.title, r.file_name, r.manufacturer, r.notes, r.dn && `dn${r.dn}`, r.od && `od${r.od}`, r.pn && `pn${r.pn}`, r.sn && `sn${r.sn}`]
+        .some((v) => norm(v).includes(t)))
+      .sort((a, b) => famOrder(a.family) - famOrder(b.family)
+        || ((a.dn ?? a.od ?? 0) - (b.dn ?? b.od ?? 0))
+        || ((Number(a.pn) || 0) - (Number(b.pn) || 0))
+        || ((a.sn ?? 0) - (b.sn ?? 0)));
+  }, [rows, q]);
+  const active = sorted.filter((r) => r.active);
+  const inactive = sorted.filter((r) => !r.active);
+
+  async function saveField(r: SpecLibraryRow, field: string, raw: string): Promise<string | null> {
+    let value: any = raw.trim() || null;
+    if (field === 'title' && !value) return 'שם המפרט הוא שדה חובה';
+    if (value != null && NUMERIC_FIELDS.has(field)) {
+      const n = field === 'pn' ? parseFloat(String(value).replace(',', '.')) : parseInt(String(value).replace(/[^\d]/g, ''), 10);
+      if (isNaN(n)) return 'יש להזין מספר';
+      value = field === 'sn' && n > 0 && n < 1000 ? n * 1000 : n; // SN10 → 10000
+    }
+    const { error } = await supabase.from('spec_library').update({ [field]: value }).eq('id', r.id);
+    if (error) return error.message;
+    setRows((list) => list.map((o) => (o.id === r.id ? { ...o, [field]: value } : o)));
+    return null;
+  }
+
+  async function toggleActive(r: SpecLibraryRow) {
+    const next = !r.active;
+    if (next && r.dn == null && r.od == null) {
+      alert('כדי שהמפרט ישמש לזיהוי אוטומטי יש להזין קודם DN או OD.');
+      return;
+    }
+    const { error } = await supabase.from('spec_library').update({ active: next }).eq('id', r.id);
+    if (error) { alert('שגיאה בשמירה: ' + error.message); return; }
+    setRows((list) => list.map((o) => (o.id === r.id ? { ...o, active: next } : o)));
+  }
+
+  function openFile(path: string) {
+    // Open synchronously in the click handler so Safari keeps the user gesture.
+    const w = window.open('about:blank', '_blank');
+    supabase.storage.from('project-files').createSignedUrl(path, 3600).then(({ data, error }) => {
+      if (error || !data?.signedUrl) { w?.close(); alert('לא הצלחתי לפתוח את הקובץ: ' + (error?.message || '')); return; }
+      if (w) w.location.href = data.signedUrl; else window.location.href = data.signedUrl;
+    });
+  }
+
+  async function upload(fileList: FileList | null) {
+    const files = Array.from(fileList || []); // snapshot before the input is cleared
+    if (!files.length) return;
+    setUploading(true);
+    const { data: { user } } = await supabase.auth.getUser();
+    const failed: string[] = [];
+    for (const file of files) {
+      const path = `spec-library/${crypto.randomUUID()}.${safeExt(file)}`;
+      const { error: upErr } = await supabase.storage.from('project-files').upload(path, file, { contentType: file.type || undefined });
+      if (upErr) { failed.push(`${file.name}: ${upErr.message}`); continue; }
+      const parsed = parseSpecFileName(file.name);
+      const { error: insErr } = await supabase.from('spec_library').insert({
+        title: file.name.replace(/\.[A-Za-z0-9]+$/, ''),
+        ...parsed,
+        file_url: path,
+        file_name: file.name,
+        active: (parsed.family === 'pipe' || parsed.family === 'jacking_pipe') && (parsed.dn != null || parsed.od != null),
+        created_by: user?.id || null,
+      });
+      if (insErr) {
+        failed.push(`${file.name}: ${insErr.message}`);
+        await supabase.storage.from('project-files').remove([path]);
+      }
+    }
+    setUploading(false);
+    if (failed.length) alert('חלק מהקבצים לא נשמרו:\n' + failed.join('\n'));
+    await load();
+  }
+
+  const num = (r: SpecLibraryRow, field: 'dn' | 'od' | 'pn' | 'sn') => (
+    <EditableCell
+      value={r[field] != null ? String(r[field]) : ''}
+      display={r[field] != null ? (field === 'sn' ? Number(r[field]).toLocaleString('en-US') : String(r[field])) : ''}
+      type="number" ltr width="w-20" canEdit={canEdit}
+      onSave={(v) => saveField(r, field, v)}
+    />
+  );
+
+  function row(r: SpecLibraryRow) {
+    const incomplete = r.family !== 'other' && r.family !== 'coupling' && (r.dn == null && r.od == null);
+    return (
+      <tr key={r.id} className={`border-b border-line-subtle align-top ${r.active ? '' : 'text-content-muted bg-neutral-50'}`}>
+        <td className="py-2 px-3">
+          <div className="flex items-start gap-1.5">
+            <button onClick={() => openFile(r.file_url)} className="text-azure hover:text-azure-600 shrink-0 mt-0.5" title={`פתח: ${r.file_name}`}>
+              <Icon name="spec" size={16} />
+            </button>
+            <EditableCell value={r.title} ltr width="w-80" canEdit={canEdit} onSave={(v) => saveField(r, 'title', v)} />
+          </div>
+        </td>
+        <td className="py-2 px-3">
+          <EditableCell value={r.family} display={SPEC_FAMILY_LABELS[r.family]} type="select" options={FAMILY_OPTIONS}
+            canEdit={canEdit} onSave={(v) => saveField(r, 'family', v)} />
+        </td>
+        <td className="py-2 px-3">
+          <EditableCell value={r.manufacturer || ''} type="select" options={MANUFACTURER_OPTIONS}
+            canEdit={canEdit} onSave={(v) => saveField(r, 'manufacturer', v)} />
+        </td>
+        <td className="py-2 px-3 font-mono">{num(r, 'dn')}</td>
+        <td className="py-2 px-3 font-mono">{num(r, 'od')}</td>
+        <td className="py-2 px-3 font-mono">{num(r, 'pn')}</td>
+        <td className="py-2 px-3 font-mono">{num(r, 'sn')}</td>
+        <td className="py-2 px-3">
+          <EditableCell value={r.notes || ''} width="w-56" placeholder="הערה" canEdit={canEdit} onSave={(v) => saveField(r, 'notes', v)} />
+          {incomplete && <div className="text-[11px] text-warning mt-0.5">חסר DN/OD — לא ישמש לזיהוי</div>}
+        </td>
+        <td className="py-2 px-3">
+          {canEdit ? (
+            <button onClick={() => toggleActive(r)}
+              className={`text-xs px-2 py-0.5 rounded-pill border ${r.active ? 'border-success text-success bg-success-soft hover:bg-neutral-100' : 'border-line-strong text-content-muted hover:bg-success-soft hover:text-success'}`}
+              title={r.active ? 'סמן כלא פעיל' : 'החזר לפעיל'}>
+              {r.active ? 'פעיל' : 'לא פעיל'}
+            </button>
+          ) : (
+            <span className={`text-xs ${r.active ? 'text-success' : 'text-content-muted'}`}>{r.active ? 'פעיל' : 'לא פעיל'}</span>
+          )}
+        </td>
+      </tr>
+    );
+  }
+
+  const head = (
+    <thead>
+      <tr className="bg-neutral-50 text-content-muted text-xs border-b border-line-subtle">
+        <th className="py-2 px-3 text-right font-medium">מפרט</th>
+        <th className="py-2 px-3 text-right font-medium">משפחה</th>
+        <th className="py-2 px-3 text-right font-medium">יצרן</th>
+        <th className="py-2 px-3 text-right font-medium">DN</th>
+        <th className="py-2 px-3 text-right font-medium">OD</th>
+        <th className="py-2 px-3 text-right font-medium">PN</th>
+        <th className="py-2 px-3 text-right font-medium">SN</th>
+        <th className="py-2 px-3 text-right font-medium">הערות</th>
+        <th className="py-2 px-3 text-right font-medium">סטטוס</th>
+      </tr>
+    </thead>
+  );
+
+  return (
+    <div className="p-6 max-w-7xl mx-auto" dir="rtl">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-content-strong"><Icon name="spec" size={24} /> מאגר מפרטים טכניים</h1>
+          <p className="text-sm text-content-muted mt-1 max-w-2xl">
+            הצעת מחיר בטיוטה מצרפת אוטומטית את המפרט שתואם לכל שורת צינור לפי קוטר, לחץ (PN) וקשיחות (SN).
+            מפרט שבו PN או SN ריקים נחשב כללי לאותו קוטר. {canEdit && 'לחץ על תא כדי לערוך · מפרט לא נמחק — מסמנים "לא פעיל".'}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="חיפוש שם / DN600 / SN10000"
+            className="border border-line-strong rounded-md px-3 py-1.5 text-sm w-60 focus:outline-none focus:border-primary" />
+          {canEdit && (
+            <>
+              <input ref={fileRef} type="file" multiple accept=".pdf,.png,.jpg,.jpeg" className="hidden"
+                onChange={(e) => { upload(e.target.files); e.target.value = ''; }} />
+              <button onClick={() => fileRef.current?.click()} disabled={uploading}
+                className="bg-primary text-white text-sm px-3 py-1.5 rounded-md hover:bg-primary-700 inline-flex items-center gap-1 disabled:opacity-50">
+                <Icon name="add" size={16} /> {uploading ? 'מעלה…' : 'העלאת מפרטים'}
+              </button>
+            </>
+          )}
+          <Link href="/settings/users" className="text-sm text-primary hover:underline">← הגדרות</Link>
+        </div>
+      </div>
+
+      {loading ? (
+        <p className="text-sm text-content-muted">טוען…</p>
+      ) : (
+        <>
+          <div className="bg-white border border-line-subtle rounded-lg overflow-x-auto">
+            <table className="w-full text-sm">
+              {head}
+              <tbody>
+                {active.map(row)}
+                {active.length === 0 && (
+                  <tr><td colSpan={9} className="py-6 text-center text-content-muted">אין מפרטים פעילים{q ? ' שתואמים לחיפוש' : ''}</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {inactive.length > 0 && (
+            <div className="mt-6">
+              <button onClick={() => setShowInactive((v) => !v)} className="text-sm text-content-muted hover:text-content-strong mb-2">
+                {showInactive ? '▾' : '▸'} לא פעילים / לבדיקה ({inactive.length}) — לא משמשים לזיהוי אוטומטי
+              </button>
+              {showInactive && (
+                <div className="bg-white border border-line-subtle rounded-lg overflow-x-auto">
+                  <table className="w-full text-sm">
+                    {head}
+                    <tbody>{inactive.map(row)}</tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
