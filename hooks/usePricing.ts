@@ -78,6 +78,7 @@ export interface UsePricingReturn {
   // Actions
   createCostInput: () => Promise<void>;
   duplicateCostInput: (ciId: string) => Promise<void>;
+  copyCostInputToProject: (ciId: string, targetProjectId: string, targetProjectName: string) => Promise<boolean>;
   parseCostFile: (fileList: FileList | File[], costInputId: string) => Promise<void>;
   updateCostItem: (idx: number, field: string, val: any) => void;
   saveCostInputItems: (costInputId: string) => Promise<void>;
@@ -523,6 +524,39 @@ export function usePricing(projectId: string): UsePricingReturn {
       alert(`✅ התמחור שוכפל (${nci.source_name}) — ${items?.length || 0} פריטים${srcAtts.length ? `, ${srcAtts.length} קבצים` : ''}.`);
     } catch (e: any) {
       alert(`שגיאה בשכפול: ${e?.message || e}`);
+    }
+  }
+
+  // Copy a cost input (row + all items, atomically via the RPC) into ANOTHER
+  // project — e.g. reuse a supplier pricing for a new project instead of
+  // re-extracting it from screenshots. Source attachment rows are mirrored onto
+  // the copy (same storage objects, see removeStorageIfOrphan). Nothing changes
+  // in this project's local state; returns true on success.
+  async function copyCostInputToProject(ciId: string, targetProjectId: string, targetProjectName: string): Promise<boolean> {
+    try {
+      const { data: newId, error: rpcErr } = await supabase.rpc('duplicate_cost_input', { p_ci_id: ciId, p_target_project_id: targetProjectId });
+      if (rpcErr || !newId) { alert(`שגיאה בהעתקה: ${rpcErr?.message || 'לא הוחזר מזהה'}`); return false; }
+
+      const srcAtts = attachments.filter((a) => a.entity_type === 'cost_input' && a.entity_id === ciId);
+      let attFailed = false;
+      if (srcAtts.length) {
+        const rows = srcAtts.map((a) => ({
+          entity_type: 'cost_input', entity_id: newId, project_id: targetProjectId,
+          file_name: a.file_name, file_url: a.file_url, file_type: a.file_type, file_size_bytes: a.file_size_bytes,
+        }));
+        const { error: attErr } = await supabase.from('attachments').insert(rows);
+        attFailed = !!attErr;
+      }
+
+      const { count } = await supabase.from('cost_input_items').select('id', { count: 'exact', head: true }).eq('cost_input_id', newId);
+      const attNote = srcAtts.length ? (attFailed ? `\n⚠️ ${srcAtts.length} קבצי המקור לא הועתקו.` : `, ${srcAtts.length} קבצים`) : '';
+      if (confirm(`✅ התמחור הועתק לפרויקט "${targetProjectName}" — ${count ?? 0} פריטים${attNote}.\n\nלעבור לפרויקט עכשיו?`)) {
+        window.location.href = `/projects/${targetProjectId}`;
+      }
+      return true;
+    } catch (e: any) {
+      alert(`שגיאה בהעתקה: ${e?.message || e}`);
+      return false;
     }
   }
 
@@ -1633,7 +1667,7 @@ export function usePricing(projectId: string): UsePricingReturn {
     expandedQuote, setExpandedQuote,
     expandedCostInput, setExpandedCostInput,
     parsingCostFile, saving, uploadingFile,
-    createCostInput, duplicateCostInput, parseCostFile, updateCostItem, saveCostInputItems,
+    createCostInput, duplicateCostInput, copyCostInputToProject, parseCostFile, updateCostItem, saveCostInputItems,
     startEditCostInput, cancelEditCostInput, setEditingCostItems,
     contacts, customers, customerContacts, refreshCustomers, addCustomerContact, assignQuoteContact,
     contractTemplates, setQuoteContractTemplate, setQuoteContractOverrides, toggleFieldWorksTerms, fetchTemplateContent, refreshContractTemplates, refreshProjectDrawings,
