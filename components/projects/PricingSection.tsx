@@ -391,6 +391,7 @@ function CostsTab({ p }: { p: ReturnType<typeof usePricing> }) {
 }
 
 function CostInputCard({ ci, p }: { ci: any; p: ReturnType<typeof usePricing> }) {
+  const [copyOpen, setCopyOpen] = useState(false);
   const isExp = p.expandedCostInput === ci.id;
   const isEdit = p.editingCostInput === ci.id;
   const citems = p.costInputItems[ci.id] || [];
@@ -517,6 +518,7 @@ function CostInputCard({ ci, p }: { ci: any; p: ReturnType<typeof usePricing> })
                 </label>
               )}
               <button onClick={(e) => { e.stopPropagation(); p.duplicateCostInput(ci.id); }} className="text-[12px] bg-primary-50 text-primary px-3 py-1 rounded-lg hover:bg-primary-50 transition-colors"><Icon name="copy" size={16} /> שכפל</button>
+              <button onClick={(e) => { e.stopPropagation(); setCopyOpen(true); }} className="text-[12px] bg-primary-50 text-primary px-3 py-1 rounded-lg hover:bg-primary-50 transition-colors"><Icon name="send" size={16} /> העתק לפרויקט</button>
               <button onClick={(e) => { e.stopPropagation(); p.toggleArchiveCostInput(ci.id); }} className={`text-[12px] px-3 py-1 rounded-lg transition-colors ${archived ? 'bg-success-soft text-success hover:bg-success-soft' : 'bg-neutral-100 text-content-muted hover:bg-neutral-200'}`}>{archived ? <><Icon name="restore" size={16} /> שחזר</> : <><Icon name="archive" size={16} /> סיים תמחור</>}</button>
               <button onClick={(e) => {
                 e.stopPropagation();
@@ -557,7 +559,62 @@ function CostInputCard({ ci, p }: { ci: any; p: ReturnType<typeof usePricing> })
           {!isEdit && citems.length > 0 && <PipeCalcHelper citems={citems} ci={ci} rates={p.exchangeRates} />}
         </div>
       )}
+      {copyOpen && <CopyToProjectModal ci={ci} p={p} onClose={() => setCopyOpen(false)} />}
     </div>
+  );
+}
+
+// "העתק לפרויקט" — pick a target project and copy this cost input (row + items
+// + source-file links) into it via the duplicate_cost_input RPC.
+function CopyToProjectModal({ ci, p, onClose }: { ci: any; p: ReturnType<typeof usePricing>; onClose: () => void }) {
+  const [projects, setProjects] = useState<{ id: string; name: string; realization_status: string | null }[] | null>(null);
+  const [target, setTarget] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const supabase = createClient();
+    supabase.from('projects').select('id, name, realization_status').neq('id', ci.project_id).order('name')
+      .then(({ data }) => setProjects(data || []));
+  }, [ci.project_id]);
+
+  const isArchived = (s: string | null) => s === 'הסתיים' || s === 'בוטל';
+  const options = (projects || [])
+    .slice()
+    .sort((a, b) => Number(isArchived(a.realization_status)) - Number(isArchived(b.realization_status)))
+    .map((pr) => ({ value: pr.id, label: pr.name, group: isArchived(pr.realization_status) ? 'ארכיון' : 'פרויקטים פעילים' }));
+  const targetName = projects?.find((pr) => pr.id === target)?.name || '';
+  const itemCount = (p.costInputItems[ci.id] || []).length;
+
+  async function submit() {
+    if (!target || busy) return;
+    setBusy(true);
+    const ok = await p.copyCostInputToProject(ci.id, target, targetName);
+    setBusy(false);
+    if (ok) onClose();
+  }
+
+  return (
+    <Modal
+      open
+      onClose={busy ? () => {} : onClose}
+      title="העתקת תמחור לפרויקט אחר"
+      size="sm"
+      footer={(
+        <div className="flex gap-2 justify-end">
+          <Button variant="secondary" onClick={onClose} disabled={busy}>ביטול</Button>
+          <Button onClick={submit} disabled={!target || busy}>{busy ? 'מעתיק…' : 'העתק'}</Button>
+        </div>
+      )}
+    >
+      <p className="text-[13px] text-content-body mb-3">
+        התמחור <span className="font-semibold">{ci.source_name}</span> ({itemCount} פריטים) יועתק כתמחור חדש בפרויקט שתבחר, כולל קישור לקבצי המקור. התמחור כאן לא משתנה.
+      </p>
+      <Field label="פרויקט יעד">
+        {projects === null
+          ? <p className="text-[12px] text-content-muted">טוען פרויקטים…</p>
+          : <SearchableSelect value={target} onChange={setTarget} options={options} placeholder="בחר פרויקט…" searchPlaceholder="חיפוש פרויקט…" />}
+      </Field>
+    </Modal>
   );
 }
 

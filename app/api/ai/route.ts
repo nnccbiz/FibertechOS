@@ -515,7 +515,12 @@ export async function POST(request: NextRequest) {
           temperature: 0,
           topK: 1,
           topP: 0.1,
-          maxOutputTokens: 16384,
+          // Gemini 2.5 counts THINKING tokens inside maxOutputTokens. With the
+          // old 16384 cap == the 16384 thinking budget, a dense table could
+          // spend the whole cap on thinking and the JSON came back cut off →
+          // unparseable → the user got "no items" with no error. 65536 is
+          // 2.5 Pro's output ceiling: thinking ≤16384 leaves ≥49k for the JSON.
+          maxOutputTokens: 65536,
           // Force Pro to spend a generous thinking budget reading the image
           // before writing JSON, so it grounds in the actual content instead
           // of pattern-matching to GRP-supplier templates from training.
@@ -536,6 +541,7 @@ export async function POST(request: NextRequest) {
       console.log(`[AI route] per-file extraction: ${filesForGemini.length} file(s) to Gemini, ${excelItems.length} Excel items already parsed`);
 
       const failedFiles: string[] = [];
+      let truncatedFiles = 0;
       let lastError: any = null;
       for (const file of filesForGemini) {
         const processed = await processFiles([file]);
@@ -549,9 +555,13 @@ export async function POST(request: NextRequest) {
 
         console.log(`[AI route] extracting "${file.name}" model=${GEMINI_EXTRACTION_MODEL} pdfs=${processed.pdfFiles.length} images=${processed.imageFiles.length} textLen=${processed.text.length} promptLen=${promptText.length}`);
         let text = '';
+        let finishReason = '';
         try {
           const result = await generateWithRetry(model, parts);
           text = result.response.text();
+          finishReason = String(result.response.candidates?.[0]?.finishReason || '');
+          const u: any = result.response.usageMetadata || {};
+          console.log(`[AI route] "${file.name}" finish=${finishReason} thoughts=${u.thoughtsTokenCount ?? '?'} output=${u.candidatesTokenCount ?? '?'} total=${u.totalTokenCount ?? '?'}`);
         } catch (e: any) {
           const status = e?.status || e?.response?.status;
           console.error(`[AI route] Gemini error ${status} on "${file.name}" (after retries): ${e?.message}`);
@@ -570,7 +580,8 @@ export async function POST(request: NextRequest) {
           const cleaned = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
           p = JSON.parse(cleaned);
         } catch {
-          console.warn(`[AI route] could not parse JSON from "${file.name}" (first 300): ${text.slice(0, 300)}`);
+          console.warn(`[AI route] could not parse JSON from "${file.name}" (finish=${finishReason}, len=${text.length}, first 300): ${text.slice(0, 300)}`);
+          if (finishReason === 'MAX_TOKENS') truncatedFiles++;
           failedFiles.push(file.name || 'קובץ');
           continue;
         }
@@ -589,6 +600,17 @@ export async function POST(request: NextRequest) {
           { error: errMsg, gemini_status: status, summary: `שגיאה ${status || ''}: ${errMsg}`, message: errMsg },
           { status: 500 },
         );
+      }
+
+      // Nothing extracted and a file came back unreadable (cut-off or invalid
+      // JSON) → say so explicitly instead of an empty list the client shows as
+      // a generic "couldn't extract" with no reason.
+      if (allItems.length === 0 && failedFiles.length > 0) {
+        const why = truncatedFiles > 0
+          ? 'התשובה של מנוע החילוץ נחתכה (הטבלה ארוכה מדי לקריאה אחת). נסה לפצל את הקובץ לחלקים קטנים יותר.'
+          : 'מנוע החילוץ החזיר תשובה לא תקינה. נסה שוב, או העלה קובץ ברור יותר.';
+        const errMsg = `לא הצלחתי לחלץ פריטים מ-${failedFiles.join(', ')}: ${why}`;
+        return NextResponse.json({ error: errMsg, message: errMsg, summary: errMsg, data: [], failed_files: failedFiles });
       }
 
       const parsed: any = {
