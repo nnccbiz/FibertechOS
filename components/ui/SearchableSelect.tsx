@@ -1,13 +1,17 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 export type SelectOption = { value: string; label: string; group?: string; disabled?: boolean };
 
 /**
  * Drop-in replacement for a native <select> with a built-in search box.
  * Pass the same value/onChange you'd give a select, plus an `options` array.
- * The popover is fixed-positioned so it escapes table/overflow containers.
+ * The popover is fixed-positioned and portalled to <body>, so it escapes
+ * table/overflow containers AND transformed ancestors (e.g. the Modal card's
+ * scale transition — a transform makes `position: fixed` resolve against that
+ * ancestor and its overflow-hidden clips the list).
  */
 export default function SearchableSelect({
   value,
@@ -127,7 +131,7 @@ export default function SearchableSelect({
           viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
         ><polyline points="6 9 12 15 18 9" /></svg>
       </button>
-      {open && coords && (
+      {open && coords && typeof document !== 'undefined' && createPortal(
         <div
           ref={popRef}
           dir="rtl"
@@ -167,7 +171,8 @@ export default function SearchableSelect({
               );
             })}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );
