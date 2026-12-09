@@ -31,6 +31,22 @@ const DECIMAL_FIELDS = new Set(['pn', 'jacking_force_t']);
 const ACCEPTED = /\.(pdf|png|jpe?g)$/i;
 
 const norm = (s: any) => String(s ?? '').trim().toLowerCase();
+const MATCHED_FAMILIES = new Set<SpecFamily>(['pipe', 'jacking_pipe', 'relining_pipe']);
+
+/** Column-filter keys. Select columns filter on an exact value; text columns on "contains". */
+type FilterKey = 'title' | 'family' | 'manufacturer' | 'dn' | 'od' | 'pn' | 'sn' | 'jacking_force_t' | 'notes';
+const SELECT_FILTERS: FilterKey[] = ['family', 'manufacturer', 'dn', 'od', 'pn', 'sn', 'jacking_force_t'];
+const EMPTY = '__empty__';
+const cellKey = (r: SpecLibraryRow, k: FilterKey): string => {
+  const v = (r as any)[k];
+  return v == null || v === '' ? EMPTY : String(Number.isFinite(Number(v)) && k !== 'family' && k !== 'manufacturer' ? Number(v) : v);
+};
+const filterLabel = (k: FilterKey, v: string) => {
+  if (v === EMPTY) return '(ריק)';
+  if (k === 'family') return SPEC_FAMILY_LABELS[v as SpecFamily] || v;
+  if (k === 'sn') return Number(v).toLocaleString('en-US');
+  return v;
+};
 
 export default function SpecLibraryPage() {
   const supabase = createClient();
@@ -39,6 +55,9 @@ export default function SpecLibraryPage() {
   const [rows, setRows] = useState<SpecLibraryRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState('');
+  const [filters, setFilters] = useState<Partial<Record<FilterKey, string>>>({});
+  const setFilter = (k: FilterKey, v: string) => setFilters((f) => { const n = { ...f }; if (v) n[k] = v; else delete n[k]; return n; });
+  const activeFilterCount = Object.keys(filters).length;
   const [showInactive, setShowInactive] = useState(false);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -55,15 +74,31 @@ export default function SpecLibraryPage() {
 
   const sorted = useMemo(() => {
     const t = norm(q);
-    const famOrder = (f: string) => ['pipe', 'jacking_pipe', 'coupling', 'other'].indexOf(f);
+    const famOrder = (f: string) => ['pipe', 'relining_pipe', 'jacking_pipe', 'coupling', 'other'].indexOf(f);
     return rows
+      .filter((r) => (Object.entries(filters) as [FilterKey, string][]).every(([k, v]) =>
+        SELECT_FILTERS.includes(k) ? cellKey(r, k) === v : norm(k === 'title' ? `${r.title} ${r.file_name}` : (r as any)[k]).includes(norm(v))))
       .filter((r) => !t || [r.title, r.file_name, r.manufacturer, r.notes, r.dn && `dn${r.dn}`, r.od && `od${r.od}`, r.pn && `pn${r.pn}`, r.sn && `sn${r.sn}`, r.jacking_force_t && `jf${r.jacking_force_t}`]
         .some((v) => norm(v).includes(t)))
       .sort((a, b) => famOrder(a.family) - famOrder(b.family)
         || ((a.dn ?? a.od ?? 0) - (b.dn ?? b.od ?? 0))
         || ((Number(a.pn) || 0) - (Number(b.pn) || 0))
         || ((a.sn ?? 0) - (b.sn ?? 0)));
-  }, [rows, q]);
+  }, [rows, q, filters]);
+
+  /** Distinct values per select-filter column (over all rows, so a filter never hides its own options). */
+  const filterOptions = useMemo(() => {
+    const out = {} as Record<FilterKey, string[]>;
+    for (const k of SELECT_FILTERS) {
+      const set = new Set(rows.map((r) => cellKey(r, k)));
+      out[k] = [...set].sort((a, b) => {
+        if (a === EMPTY) return 1; if (b === EMPTY) return -1;
+        const na = Number(a), nb = Number(b);
+        return Number.isFinite(na) && Number.isFinite(nb) ? na - nb : filterLabel(k, a).localeCompare(filterLabel(k, b), 'he');
+      });
+    }
+    return out;
+  }, [rows]);
   const active = sorted.filter((r) => r.active);
   const inactive = sorted.filter((r) => !r.active);
 
@@ -83,7 +118,7 @@ export default function SpecLibraryPage() {
 
   async function toggleActive(r: SpecLibraryRow) {
     const next = !r.active;
-    if (next && r.dn == null && r.od == null) {
+    if (next && MATCHED_FAMILIES.has(r.family) && r.dn == null && r.od == null) {
       alert('כדי שהמפרט ישמש לזיהוי אוטומטי יש להזין קודם DN או OD.');
       return;
     }
@@ -120,7 +155,7 @@ export default function SpecLibraryPage() {
         ...parsed,
         file_url: path,
         file_name: file.name,
-        active: (parsed.family === 'pipe' || parsed.family === 'jacking_pipe') && (parsed.dn != null || parsed.od != null),
+        active: MATCHED_FAMILIES.has(parsed.family) && (parsed.dn != null || parsed.od != null),
         created_by: user?.id || null,
       });
       if (insErr) {
@@ -175,7 +210,7 @@ export default function SpecLibraryPage() {
   );
 
   function row(r: SpecLibraryRow) {
-    const incomplete = r.family !== 'other' && r.family !== 'coupling' && (r.dn == null && r.od == null);
+    const incomplete = MATCHED_FAMILIES.has(r.family) && r.dn == null && r.od == null;
     return (
       <tr key={r.id} className={`border-b border-line-subtle align-top ${r.active ? '' : 'text-content-muted bg-neutral-50'}`}>
         <td className="py-2 px-3">
@@ -186,26 +221,26 @@ export default function SpecLibraryPage() {
             <EditableCell value={r.title} ltr width="w-80" canEdit={canEdit} onSave={(v) => saveField(r, 'title', v)} />
           </div>
         </td>
-        <td className="py-2 px-3">
+        <td className="py-2 px-3 text-center">
           <EditableCell value={r.family} display={SPEC_FAMILY_LABELS[r.family]} type="select" options={FAMILY_OPTIONS}
             canEdit={canEdit} onSave={(v) => saveField(r, 'family', v)} />
         </td>
-        <td className="py-2 px-3">
+        <td className="py-2 px-3 text-center">
           <EditableCell value={r.manufacturer || ''} type="select" options={manufacturerOptions(r.manufacturer)}
             canEdit={canEdit} onSave={(v) => saveField(r, 'manufacturer', v)} />
         </td>
-        <td className="py-2 px-3 font-mono">{num(r, 'dn')}</td>
-        <td className="py-2 px-3 font-mono">{num(r, 'od')}</td>
-        <td className="py-2 px-3 font-mono">{num(r, 'pn')}</td>
-        <td className="py-2 px-3 font-mono">{num(r, 'sn')}</td>
-        <td className="py-2 px-3 font-mono">
+        <td className="py-2 px-3 font-mono text-center">{num(r, 'dn')}</td>
+        <td className="py-2 px-3 font-mono text-center">{num(r, 'od')}</td>
+        <td className="py-2 px-3 font-mono text-center">{num(r, 'pn')}</td>
+        <td className="py-2 px-3 font-mono text-center">{num(r, 'sn')}</td>
+        <td className="py-2 px-3 font-mono text-center">
           {r.family === 'jacking_pipe' ? num(r, 'jacking_force_t') : <span className="text-neutral-300">—</span>}
         </td>
         <td className="py-2 px-3">
           <EditableCell value={r.notes || ''} width="w-56" placeholder="הערה" canEdit={canEdit} onSave={(v) => saveField(r, 'notes', v)} />
           {incomplete && <div className="text-[11px] text-warning mt-0.5">חסר DN/OD — לא ישמש לזיהוי</div>}
         </td>
-        <td className="py-2 px-3">
+        <td className="py-2 px-3 text-center">
           {canEdit ? (
             <button onClick={() => toggleActive(r)}
               className={`text-xs px-2 py-0.5 rounded-pill border ${r.active ? 'border-success text-success bg-success-soft hover:bg-neutral-100' : 'border-line-strong text-content-muted hover:bg-success-soft hover:text-success'}`}
@@ -220,19 +255,47 @@ export default function SpecLibraryPage() {
     );
   }
 
+  const th = 'py-2 px-3 font-medium align-bottom';
+  const selectFilter = (k: FilterKey) => (
+    <select value={filters[k] ?? ''} onChange={(e) => setFilter(k, e.target.value)}
+      className={`w-full min-w-[4.5rem] border rounded px-1 py-0.5 text-[12px] font-normal bg-white focus:outline-none focus:border-primary ${filters[k] ? 'border-primary text-primary' : 'border-line-subtle text-content-body'}`}>
+      <option value="">הכל</option>
+      {filterOptions[k]?.map((v) => <option key={v} value={v}>{filterLabel(k, v)}</option>)}
+    </select>
+  );
+  const textFilter = (k: FilterKey, ph: string) => (
+    <input value={filters[k] ?? ''} onChange={(e) => setFilter(k, e.target.value)} placeholder={ph}
+      className={`w-full border rounded px-1.5 py-0.5 text-[12px] font-normal focus:outline-none focus:border-primary ${filters[k] ? 'border-primary' : 'border-line-subtle'}`} />
+  );
   const head = (
     <thead>
-      <tr className="bg-neutral-50 text-content-muted text-xs border-b border-line-subtle">
-        <th className="py-2 px-3 text-right font-medium">מפרט</th>
-        <th className="py-2 px-3 text-right font-medium">משפחה</th>
-        <th className="py-2 px-3 text-right font-medium">יצרן</th>
-        <th className="py-2 px-3 text-right font-medium">DN</th>
-        <th className="py-2 px-3 text-right font-medium">OD</th>
-        <th className="py-2 px-3 text-right font-medium">PN</th>
-        <th className="py-2 px-3 text-right font-medium">SN</th>
-        <th className="py-2 px-3 text-right font-medium" title="כוח דחיקה מותר בטון — לצנרת דחיקה">כוח דחיקה (טון)</th>
-        <th className="py-2 px-3 text-right font-medium">הערות</th>
-        <th className="py-2 px-3 text-right font-medium">סטטוס</th>
+      <tr className="bg-neutral-50 text-content-muted text-xs">
+        <th className={`${th} text-right`}>מפרט</th>
+        <th className={`${th} text-center`}>משפחה</th>
+        <th className={`${th} text-center`}>יצרן</th>
+        <th className={`${th} text-center`}>DN</th>
+        <th className={`${th} text-center`}>OD</th>
+        <th className={`${th} text-center`}>PN</th>
+        <th className={`${th} text-center`}>SN</th>
+        <th className={`${th} text-center`} title="כוח דחיקה מותר בטון — לצנרת דחיקה">כוח דחיקה (טון)</th>
+        <th className={`${th} text-right`}>הערות</th>
+        <th className={`${th} text-center`}>סטטוס</th>
+      </tr>
+      <tr className="bg-neutral-50 border-b border-line-subtle">
+        <th className="px-3 pb-2">{textFilter('title', 'סינון שם…')}</th>
+        <th className="px-2 pb-2">{selectFilter('family')}</th>
+        <th className="px-2 pb-2">{selectFilter('manufacturer')}</th>
+        <th className="px-2 pb-2">{selectFilter('dn')}</th>
+        <th className="px-2 pb-2">{selectFilter('od')}</th>
+        <th className="px-2 pb-2">{selectFilter('pn')}</th>
+        <th className="px-2 pb-2">{selectFilter('sn')}</th>
+        <th className="px-2 pb-2">{selectFilter('jacking_force_t')}</th>
+        <th className="px-3 pb-2">{textFilter('notes', 'סינון הערה…')}</th>
+        <th className="px-2 pb-2 text-center">
+          {activeFilterCount > 0 && (
+            <button onClick={() => setFilters({})} className="text-[11px] text-primary hover:underline whitespace-nowrap">נקה סינון</button>
+          )}
+        </th>
       </tr>
     </thead>
   );
@@ -283,7 +346,7 @@ export default function SpecLibraryPage() {
               <tbody>
                 {active.map(row)}
                 {active.length === 0 && (
-                  <tr><td colSpan={10} className="py-6 text-center text-content-muted">אין מפרטים פעילים{q ? ' שתואמים לחיפוש' : ''}</td></tr>
+                  <tr><td colSpan={10} className="py-6 text-center text-content-muted">אין מפרטים פעילים{q || activeFilterCount ? ' שתואמים לסינון' : ''}</td></tr>
                 )}
               </tbody>
             </table>

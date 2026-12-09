@@ -17,11 +17,12 @@
  * SN22000, 1048 t). See matchLibrarySpec.
  */
 
-export type SpecFamily = 'pipe' | 'jacking_pipe' | 'coupling' | 'other';
+export type SpecFamily = 'pipe' | 'jacking_pipe' | 'relining_pipe' | 'coupling' | 'other';
 
 export const SPEC_FAMILY_LABELS: Record<SpecFamily, string> = {
   pipe: 'צינור',
   jacking_pipe: 'צינור דחיקה',
+  relining_pipe: 'צינור השחלה',
   coupling: 'מחבר / שרוול',
   other: 'אחר',
 };
@@ -79,6 +80,9 @@ export function parseJackingForce(text: string): number | null {
   return /kn/i.test(m[2] || '') ? Math.round(v / 9.80665) : v;
 }
 
+/** Relining / sliplining pipe (צינור השחלה) — incl. the common "Reilining" misspelling. */
+const RELINING_RE = /re-?i?lining|slip-?lining|השחל/i;
+
 /** Jacking tolerances — OD in mm, SN relative to the line's value. */
 const JACK_OD_TOL_MM = 5;
 const JACK_SN_TOL = 0.1;
@@ -94,7 +98,8 @@ export function parseSpecFileName(fileName: string): Pick<SpecLibraryRow, 'famil
   const pn = ft ? num(ft[3]) : num(n.match(/PN\s*0*(\d+(?:\.\d+)?)/i)?.[1]);
   const sn = normSn(ft ? intOf(ft[4]) : intOf(n.match(/SN\s*(\d[\d.,]*)/i)?.[1]));
   let family: SpecFamily;
-  if (/jacking|\bJF\s*:?\s*\d|structural|25780/i.test(n)) family = 'jacking_pipe';
+  if (RELINING_RE.test(n)) family = 'relining_pipe';
+  else if (/jacking|\bJF\s*:?\s*\d|structural|25780/i.test(n)) family = 'jacking_pipe';
   else if (/sleeve|coupling/i.test(n)) family = 'coupling';
   else if (/חבישה|מגלש/i.test(n)) family = 'other';
   else if (ft || /(DN|OD)\s*\d/i.test(n)) family = 'pipe';
@@ -106,8 +111,8 @@ export function parseSpecFileName(fileName: string): Pick<SpecLibraryRow, 'famil
 
 /** What a quote line needs a sheet for. `null` → the line isn't a pipe (no sheet expected). */
 export interface SpecTarget {
-  family: 'pipe' | 'jacking_pipe';
-  size: number | null; // DN (pipe) / OD (jacking pipe, falls back to DN)
+  family: 'pipe' | 'jacking_pipe' | 'relining_pipe';
+  size: number | null; // DN (pipe / relining) / OD (jacking pipe, falls back to DN)
   pn: number | null;
   sn: number | null;
   /** Required jacking force in tons (jacking lines only). */
@@ -121,7 +126,8 @@ export function quoteItemSpecTarget(item: { product_name?: string | null; dn_siz
   const name = String(item.product_name || '');
   const t = name.toLowerCase();
   const isJacking = /jacking|דחיקה/.test(t);
-  const isPipe = isJacking || /rocker|roker|רוקר|pipe|צינור|צנרת/.test(t);
+  const isRelining = !isJacking && RELINING_RE.test(t);
+  const isPipe = isJacking || isRelining || /rocker|roker|רוקר|pipe|צינור|צנרת/.test(t);
   if (!isPipe) return null;
   // A coupling line that merely mentions the pipe ("coupling for pipe …") is
   // still a coupling — only treat it as a pipe when the pipe word comes first
@@ -131,7 +137,7 @@ export function quoteItemSpecTarget(item: { product_name?: string | null; dn_siz
     const coupIdx = t.search(/coupling|מחבר|מצמד|sleeve/);
     if (coupIdx < pipeIdx) return null;
   }
-  const family: SpecTarget['family'] = isJacking ? 'jacking_pipe' : 'pipe';
+  const family: SpecTarget['family'] = isJacking ? 'jacking_pipe' : isRelining ? 'relining_pipe' : 'pipe';
   const dn = intOf(item.dn_size) ?? intOf(name.match(/DN\s*(\d+)/i)?.[1]);
   const od = intOf(name.match(/OD\s*(\d+)/i)?.[1]) ?? intOf(name.match(/קוטר חיצוני\s*(\d+)/)?.[1]);
   const size = family === 'jacking_pipe' ? (od ?? dn) : (dn ?? intOf(name.match(/קוטר\s*(\d+)/)?.[1]));
