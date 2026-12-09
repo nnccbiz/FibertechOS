@@ -11,6 +11,7 @@
  * RLS: read with projects/marketing view, write with projects or settings edit.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useToast } from '@/components/ui/Toast';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { usePermissions } from '@/lib/auth/permissions-context';
@@ -18,7 +19,8 @@ import Icon from '@/components/ui/Icon';
 import EditableCell from '@/components/ui/EditableCell';
 import { safeExt, filesFromDrop, materializeFiles, EMPTY_DROP_HINT } from '@/lib/dropped-files';
 import {
-  SPEC_FAMILY_LABELS, SPEC_MANUFACTURERS, parseSpecFileName, type SpecFamily, type SpecLibraryRow,
+  SPEC_FAMILY_LABELS, SPEC_MANUFACTURERS, SPEC_REVIEW_PREFIX, mergeSpecMeta, parseSpecFileName,
+  type SpecFamily, type SpecLibraryRow,
 } from '@/lib/spec-library';
 
 const FAMILY_OPTIONS = (Object.keys(SPEC_FAMILY_LABELS) as SpecFamily[]).map((f) => ({ value: f, label: SPEC_FAMILY_LABELS[f] }));
@@ -29,6 +31,18 @@ const manufacturerOptions = (current: string | null) =>
 const NUMERIC_FIELDS = new Set(['dn', 'od', 'pn', 'sn', 'jacking_force_t']);
 const DECIMAL_FIELDS = new Set(['pn', 'jacking_force_t']);
 const ACCEPTED = /\.(pdf|png|jpe?g)$/i;
+/** /api/ai caps the body at 10MB; base64 adds ~33%. Bigger sheets keep the file-name guess. */
+const MAX_AI_BYTES = 7 * 1024 * 1024;
+const isPendingReview = (r: SpecLibraryRow) => !r.active && (r.notes || '').startsWith(SPEC_REVIEW_PREFIX);
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
 
 const norm = (s: any) => String(s ?? '').trim().toLowerCase();
 const MATCHED_FAMILIES = new Set<SpecFamily>(['pipe', 'jacking_pipe', 'relining_pipe']);
@@ -60,6 +74,8 @@ export default function SpecLibraryPage() {
   const activeFilterCount = Object.keys(filters).length;
   const [showInactive, setShowInactive] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState('');
+  const toast = useToast();
   const fileRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
   const dragDepth = useRef(0);
@@ -100,7 +116,8 @@ export default function SpecLibraryPage() {
     return out;
   }, [rows]);
   const active = sorted.filter((r) => r.active);
-  const inactive = sorted.filter((r) => !r.active);
+  const pending = sorted.filter(isPendingReview);
+  const inactive = sorted.filter((r) => !r.active && !isPendingReview(r));
 
   async function saveField(r: SpecLibraryRow, field: string, raw: string): Promise<string | null> {
     let value: any = raw.trim() || null;
@@ -122,9 +139,12 @@ export default function SpecLibraryPage() {
       alert('כדי שהמפרט ישמש לזיהוי אוטומטי יש להזין קודם DN או OD.');
       return;
     }
-    const { error } = await supabase.from('spec_library').update({ active: next }).eq('id', r.id);
+    // Approving a sheet read automatically drops the "לבדיקה" marker from its notes.
+    const patch: Partial<SpecLibraryRow> = { active: next };
+    if (next && (r.notes || '').startsWith(SPEC_REVIEW_PREFIX)) patch.notes = r.notes!.slice(SPEC_REVIEW_PREFIX.length).trim() || null;
+    const { error } = await supabase.from('spec_library').update(patch).eq('id', r.id);
     if (error) { alert('שגיאה בשמירה: ' + error.message); return; }
-    setRows((list) => list.map((o) => (o.id === r.id ? { ...o, active: next } : o)));
+    setRows((list) => list.map((o) => (o.id === r.id ? { ...o, ...patch } : o)));
   }
 
   function openFile(path: string) {
@@ -145,17 +165,44 @@ export default function SpecLibraryPage() {
     setUploading(true);
     const { data: { user } } = await supabase.auth.getUser();
     const failed: string[] = [];
-    for (const file of files) {
+    let unread = 0;
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      setProgress(`מעלה וקורא את המפרט ${i + 1}/${files.length}…`);
       const path = `spec-library/${crypto.randomUUID()}.${safeExt(file)}`;
       const { error: upErr } = await supabase.storage.from('project-files').upload(path, file, { contentType: file.type || undefined });
       if (upErr) { failed.push(`${file.name}: ${upErr.message}`); continue; }
-      const parsed = parseSpecFileName(file.name);
+      const fromName = parseSpecFileName(file.name);
+      // Read the sheet itself (Gemini Pro). On any failure the file-name guess stays.
+      let ai: any = null;
+      if (file.size <= MAX_AI_BYTES) {
+        try {
+          const base64 = await fileToBase64(file);
+          const mimeType = file.type || (/\.pdf$/i.test(file.name) ? 'application/pdf' : /\.png$/i.test(file.name) ? 'image/png' : 'image/jpeg');
+          const res = await fetch('/api/ai', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'spec_meta', files: [{ base64, mimeType, name: file.name }] }),
+          });
+          const json = await res.json().catch(() => ({}));
+          if (res.ok && json?.spec) ai = json.spec;
+        } catch { /* fall back to the file name */ }
+      }
+      if (!ai) unread++;
+      const { fields, exclude } = mergeSpecMeta(ai, fromName);
+      const noteParts = [
+        ai ? null : 'הקריאה האוטומטית לא הצליחה — הערכים לפי שם הקובץ',
+        exclude,
+        fields.notes,
+      ].filter(Boolean);
+      const { title, notes: _n, ...rest } = fields;
       const { error: insErr } = await supabase.from('spec_library').insert({
-        title: file.name.replace(/\.[A-Za-z0-9]+$/, ''),
-        ...parsed,
+        title: title || file.name.replace(/\.[A-Za-z0-9]+$/, ''),
+        ...rest,
+        notes: SPEC_REVIEW_PREFIX + (noteParts.join(' · ') || 'אמת את הערכים מול המפרט'),
         file_url: path,
         file_name: file.name,
-        active: MATCHED_FAMILIES.has(parsed.family) && (parsed.dn != null || parsed.od != null),
+        // Never straight into auto-attach: the user confirms the values first.
+        active: false,
         created_by: user?.id || null,
       });
       if (insErr) {
@@ -164,8 +211,14 @@ export default function SpecLibraryPage() {
       }
     }
     setUploading(false);
-    if (failed.length) alert('חלק מהקבצים לא נשמרו:\n' + failed.join('\n'));
+    setProgress('');
     await load();
+    const ok = files.length - failed.length;
+    const msg = [
+      ok ? `${ok} מפרטים נקלטו ומחכים לבדיקה בראש הדף${unread ? ` (${unread} לא נקראו אוטומטית — מולאו לפי שם הקובץ)` : ''}.` : '',
+      failed.length ? 'חלק מהקבצים לא נשמרו:\n' + failed.join('\n') : '',
+    ].filter(Boolean).join('\n\n');
+    if (failed.length) alert(msg); else if (ok) toast.show(msg, { variant: 'success' });
   }
 
   // ── Drag-and-drop anywhere on the page (same pattern as the cost-input cards) ──
@@ -241,7 +294,19 @@ export default function SpecLibraryPage() {
           {incomplete && <div className="text-[11px] text-warning mt-0.5">חסר DN/OD — לא ישמש לזיהוי</div>}
         </td>
         <td className="py-2 px-3 text-center">
-          {canEdit ? (
+          {canEdit && isPendingReview(r) ? (
+            <div className="flex flex-col items-center gap-1">
+              <button onClick={() => toggleActive(r)}
+                className="text-xs px-2 py-0.5 rounded-pill border border-success text-white bg-success hover:opacity-90 whitespace-nowrap"
+                title="הערכים נבדקו מול המפרט — הוסף למאגר הפעיל">
+                אשר והפעל
+              </button>
+              <button onClick={() => saveField(r, 'notes', (r.notes || '').slice(SPEC_REVIEW_PREFIX.length))}
+                className="text-[11px] text-content-muted hover:text-content-strong whitespace-nowrap" title="השאר מחוץ למאגר הפעיל">
+                השאר לא פעיל
+              </button>
+            </div>
+          ) : canEdit ? (
             <button onClick={() => toggleActive(r)}
               className={`text-xs px-2 py-0.5 rounded-pill border ${r.active ? 'border-success text-success bg-success-soft hover:bg-neutral-100' : 'border-line-strong text-content-muted hover:bg-success-soft hover:text-success'}`}
               title={r.active ? 'סמן כלא פעיל' : 'החזר לפעיל'}>
@@ -316,7 +381,7 @@ export default function SpecLibraryPage() {
           <p className="text-sm text-content-muted mt-1 max-w-2xl">
             הצעת מחיר בטיוטה מצרפת אוטומטית את המפרט שתואם לכל שורת צינור לפי קוטר, לחץ (PN) וקשיחות (SN).
             מפרט שבו PN או SN ריקים נחשב כללי לאותו קוטר. צנרת דחיקה מזוהה לפי OD, כוח דחיקה (JF) ו-SN.
-            {canEdit && ' לחץ על תא כדי לערוך · גרור קבצי מפרט לכל מקום בדף כדי להעלות · מפרט לא נמחק — מסמנים "לא פעיל".'}
+            {canEdit && ' לחץ על תא כדי לערוך · גרור קבצי מפרט לכל מקום בדף כדי להעלות — המערכת קוראת את תוכן המפרט וממלאת את הטבלה, ואתה מאשר · מפרט לא נמחק — מסמנים "לא פעיל".'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -330,6 +395,7 @@ export default function SpecLibraryPage() {
                 className="bg-primary text-white text-sm px-3 py-1.5 rounded-md hover:bg-primary-700 inline-flex items-center gap-1 disabled:opacity-50">
                 <Icon name="add" size={16} /> {uploading ? 'מעלה…' : 'העלאת מפרטים'}
               </button>
+              {progress && <span className="text-xs text-content-muted">{progress}</span>}
             </>
           )}
           <Link href="/settings/users" className="text-sm text-primary hover:underline">← הגדרות</Link>
@@ -340,6 +406,20 @@ export default function SpecLibraryPage() {
         <p className="text-sm text-content-muted">טוען…</p>
       ) : (
         <>
+          {pending.length > 0 && (
+            <div className="mb-6">
+              <div className="text-sm font-medium text-warning mb-2 flex items-center gap-1.5">
+                <Icon name="warning" size={16} /> ממתינים לבדיקה ({pending.length}) — המערכת קראה את המפרטים ומילאה את הערכים. בדוק מול הקובץ, תקן אם צריך ולחץ "אשר והפעל".
+              </div>
+              <div className="bg-white border-2 border-warning rounded-lg overflow-x-auto">
+                <table className="w-full text-sm">
+                  {head}
+                  <tbody>{pending.map(row)}</tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           <div className="bg-white border border-line-subtle rounded-lg overflow-x-auto">
             <table className="w-full text-sm">
               {head}

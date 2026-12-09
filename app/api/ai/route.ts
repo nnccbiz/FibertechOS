@@ -282,6 +282,31 @@ const DRAWING_META_PROMPT = `אתה מחלץ מטא-דאטה משרטוט הנד
 - project_name: שם הפרויקט מה-title block (השדה "שם הפרויקט" / "נושא הפרויקט" / "Project").
 אם שדה לא נמצא — החזר מחרוזת ריקה. אל תמציא נתונים.`;
 
+// Technical data-sheet reading for the spec library (/settings/spec-library).
+// Values come only from the sheet; the user reviews them before the row is
+// activated for auto-attach.
+const SPEC_META_PROMPT = `אתה מהנדס צנרת GRP שקורא גיליון נתונים טכני (data sheet / מפרט טכני) של צינור ומחלץ ממנו ערכים לטבלת מאגר.
+החזר JSON בלבד, ללא markdown:
+{
+  "is_spec": <true אם זה גיליון נתונים/מפרט טכני של צינור או אביזר; false אם זה שרטוט, מכתב, הצעת מחיר או מסמך אחר>,
+  "family": "pipe|jacking_pipe|relining_pipe|coupling|other",
+  "manufacturer": "<Flowtite|Amiblu|Hobas|Subor|אחר — לפי הלוגו/הכותרת/הכתובת במסמך, או null>",
+  "dn": <קוטר נומינלי DN במ"מ (Nominal Diameter) או null>,
+  "od": <קוטר חיצוני במ"מ (External/Outside Diameter של הצינור, לא של המחבר) — מספר שלם מעוגל, או null>,
+  "pn": <לחץ נומינלי PN בבר (Nominal Pressure / Pressure Class) או null>,
+  "sn": <קשיחות נומינלית SN ב-N/m² (למשל 10000; SN10 בקילו-ניוטון = 10000) או null>,
+  "jacking_force_t": <כוח דחיקה מותר בטון (לצנרת דחיקה בלבד; kN חלקי 9.80665) או null>,
+  "project_name": "<שם פרויקט אם המסמך הוא חישוב/ניתוח לפרויקט מסוים, אחרת ריק>",
+  "title": "<כותרת קצרה באנגלית בסגנון: Flowtite Pressure Pipe DN600 PN6 SN10000>",
+  "notes": "<בעברית, קצר, מופרד ב-' · ': ייעוד (מים בלחץ / ביוב בגרביטציה / השחלה…), עובי דופן מינימלי, אורך יחידה נומינלי, סוג מחבר — רק מה שכתוב במסמך>",
+  "confidence": "high|medium|low"
+}
+חוקים:
+- קרא רק מה שכתוב במסמך. ערך שלא מופיע במפורש → null. אסור להשלים מהידע הכללי או לנחש.
+- family: צינור דחיקה (Jacking / Microtunnelling / ISO 25780) → jacking_pipe. צינור השחלה (Relining / Sliplining) → relining_pipe. צינור רגיל (Pressure Pipe / Gravity / Sewer) → pipe. מחבר/שרוול בלבד → coupling.
+- Flowtite הוא מותג של Amiblu: אם הכותרת או הלוגו אומרים FLOWTITE → "Flowtite"; HOBAS → "Hobas"; אחרת Amiblu אם זה המותג.
+- אם יש עמודות Pipe ו-Coupling — קח את ערכי ה-Pipe.`;
+
 export async function POST(request: NextRequest) {
   try {
     if (!GEMINI_API_KEY) {
@@ -380,6 +405,44 @@ export async function POST(request: NextRequest) {
         }
       }
       return NextResponse.json({ drawing_number: '', project_name: '' });
+    }
+
+    // Spec-library data-sheet reading — fills family/DN/OD/PN/SN/JF/manufacturer/notes.
+    if (mode === 'spec_meta' && Array.isArray(files) && files.length > 0) {
+      const f = files[0];
+      const mime = f.mimeType || '';
+      const isPdf = mime === 'application/pdf' || /\.pdf$/i.test(f.name || '');
+      const isImg = mime.startsWith('image/');
+      if (!f.base64 || (!isPdf && !isImg)) {
+        return NextResponse.json({ error: 'אפשר לקרוא רק PDF או תמונה.' }, { status: 400 });
+      }
+      try {
+        const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
+        const model = genAI.getGenerativeModel({
+          model: GEMINI_EXTRACTION_MODEL,
+          systemInstruction: SPEC_META_PROMPT,
+          generationConfig: {
+            responseMimeType: 'application/json', temperature: 0, topK: 1, topP: 0.1,
+            // Thinking tokens count inside maxOutputTokens on Gemini 2.5.
+            maxOutputTokens: 12288,
+            thinkingConfig: { thinkingBudget: 8192, includeThoughts: false },
+          } as any,
+        });
+        const result = await generateWithRetry(model, [
+          { inlineData: { data: f.base64, mimeType: isPdf ? 'application/pdf' : mime } },
+          { text: `קרא את גיליון הנתונים${f.name ? ` (שם הקובץ: ${String(f.name).slice(0, 200)})` : ''} והחזר את ה-JSON.` },
+        ]);
+        const raw = result.response.text().replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+        let parsed: any = null;
+        try { parsed = JSON.parse(raw); } catch {}
+        if (!parsed || typeof parsed !== 'object') {
+          return NextResponse.json({ error: 'לא הצלחתי לקרוא את המפרט.' });
+        }
+        return NextResponse.json({ spec: parsed });
+      } catch (e: any) {
+        console.error('[AI route] spec_meta error:', e?.message);
+        return NextResponse.json({ error: e?.message || 'שגיאה בקריאת המפרט' }, { status: 500 });
+      }
     }
 
     // Plain-text generation (emails, summaries) — no JSON envelope, no action

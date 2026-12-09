@@ -228,3 +228,49 @@ export function specTargetKeys(items: any[]): Set<string> {
   for (const it of items || []) { const t = quoteItemSpecTarget(it); if (t) s.add(t.key); }
   return s;
 }
+
+/** Marker prefixed to the notes of a sheet read automatically and awaiting the user's review. */
+export const SPEC_REVIEW_PREFIX = 'לבדיקה — ';
+
+const FAMILIES: SpecFamily[] = ['pipe', 'jacking_pipe', 'relining_pipe', 'coupling', 'other'];
+
+/**
+ * Merge what Gemini read off a data sheet (`/api/ai` mode `spec_meta`) over the
+ * file-name guess. The sheet wins wherever it stated a value; the file name
+ * fills only what the sheet left blank. Returns the row fields + whether the
+ * sheet should stay out of the library (not a spec / project-specific).
+ */
+export function mergeSpecMeta(
+  ai: any,
+  fromName: ReturnType<typeof parseSpecFileName>,
+): { fields: Pick<SpecLibraryRow, 'family' | 'manufacturer' | 'dn' | 'od' | 'pn' | 'sn' | 'jacking_force_t'> & { title: string | null; notes: string | null }; exclude: string | null } {
+  const a = ai && typeof ai === 'object' ? ai : {};
+  const family: SpecFamily = FAMILIES.includes(a.family) ? a.family : fromName.family;
+  const manufacturer = typeof a.manufacturer === 'string' && a.manufacturer.trim() && a.manufacturer !== 'אחר'
+    ? a.manufacturer.trim() : fromName.manufacturer;
+  // AI values arrive as JSON numbers, or strings like "617.0" / "10,000".
+  const val = (v: any): number | null => {
+    if (v == null || v === '') return null;
+    const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/[\s,]/g, ''));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const intOr = (v: any, fb: number | null) => { const n = val(v); return n != null ? Math.round(n) : fb; };
+  const numOr = (v: any, fb: number | null) => val(v) ?? fb;
+  const sn = normSn(intOr(a.sn, fromName.sn));
+  const fields = {
+    family,
+    manufacturer,
+    dn: intOr(a.dn, fromName.dn),
+    od: intOr(a.od, fromName.od),
+    pn: numOr(a.pn, num(fromName.pn)),
+    sn,
+    jacking_force_t: family === 'jacking_pipe' ? numOr(a.jacking_force_t, fromName.jacking_force_t) : null,
+    title: typeof a.title === 'string' && a.title.trim() ? a.title.trim().slice(0, 200) : null,
+    notes: typeof a.notes === 'string' && a.notes.trim() ? a.notes.trim().slice(0, 500) : null,
+  };
+  let exclude: string | null = null;
+  if (a.is_spec === false) exclude = 'לא זוהה כמפרט טכני';
+  else if (typeof a.project_name === 'string' && a.project_name.trim()) exclude = `חישוב לפרויקט ${a.project_name.trim().slice(0, 80)} — לא מתאים למאגר`;
+  else if (/subor/i.test(manufacturer || '')) exclude = 'Subor — לא בשימוש';
+  return { fields, exclude };
+}
