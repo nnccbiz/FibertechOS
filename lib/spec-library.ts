@@ -10,6 +10,11 @@
  * Only pipe-like lines are matched (pipe, rocker, jacking pipe): a rocker is a
  * short cut of the same pipe, so it shares the pipe's sheet. Couplings, bends,
  * flanges etc. are never auto-matched.
+ *
+ * Jacking pipes are matched on OD + jacking force (JF) + SN with tolerances —
+ * each sheet is a project-specific ISO 25780 analysis, and quote lines carry
+ * rounded figures ("OD2555 … SN20.000 JF 1050 Ton" vs the sheet's OD2550,
+ * SN22000, 1048 t). See matchLibrarySpec.
  */
 
 export type SpecFamily = 'pipe' | 'jacking_pipe' | 'coupling' | 'other';
@@ -21,7 +26,7 @@ export const SPEC_FAMILY_LABELS: Record<SpecFamily, string> = {
   other: 'אחר',
 };
 
-export const SPEC_MANUFACTURERS = ['Flowtite', 'Amiblu', 'Subor'];
+export const SPEC_MANUFACTURERS = ['Flowtite', 'Amiblu', 'Hobas'];
 
 export interface SpecLibraryRow {
   id: string;
@@ -32,6 +37,8 @@ export interface SpecLibraryRow {
   od: number | null;
   pn: number | string | null;
   sn: number | null;
+  /** Permissible jacking force, metric tons (jacking pipes only). */
+  jacking_force_t: number | null;
   file_url: string;
   file_name: string;
   notes: string | null;
@@ -63,8 +70,23 @@ const intOf = (v: any): number | null => {
 /** SN written in kN/m² ("SN10") → N/m² (10000). */
 const normSn = (v: number | null) => (v != null && v > 0 && v < 1000 ? v * 1000 : v);
 
+/** "JF 350 Ton" / "JF350" / "J500" / "JF 3190 kN" / "JK2550 kN" → metric tons (kN ÷ 9.80665). */
+export function parseJackingForce(text: string): number | null {
+  const m = String(text || '').match(/\bJ[FK]?\s*:?\s*(\d+(?:[.,]\d+)?)\s*(kn|ton|tons|t)?\b/i);
+  if (!m) return null;
+  const v = parseFloat(m[1].replace(',', '.'));
+  if (isNaN(v) || v <= 0) return null;
+  return /kn/i.test(m[2] || '') ? Math.round(v / 9.80665) : v;
+}
+
+/** Jacking tolerances — OD in mm, SN relative to the line's value. */
+const JACK_OD_TOL_MM = 5;
+const JACK_SN_TOL = 0.1;
+/** The sheet's permissible force must cover the line's (3% slack for rounding: 1050 t ↔ 1048 t). */
+const JACK_JF_SLACK = 0.97;
+
 /** Best-effort DN/OD/PN/SN + family from a data-sheet file name (same rules as the seed migration). */
-export function parseSpecFileName(fileName: string): Pick<SpecLibraryRow, 'family' | 'manufacturer' | 'dn' | 'od' | 'pn' | 'sn'> {
+export function parseSpecFileName(fileName: string): Pick<SpecLibraryRow, 'family' | 'manufacturer' | 'dn' | 'od' | 'pn' | 'sn' | 'jacking_force_t'> {
   const n = fileName || '';
   const ft = n.match(/^(\d{3,4})_(\d{3,4})_(\d+(?:\.\d+)?)_(\d+)_/);
   const dn = ft ? intOf(ft[1]) : intOf(n.match(/DN\s*(\d+)/i)?.[1]);
@@ -72,13 +94,14 @@ export function parseSpecFileName(fileName: string): Pick<SpecLibraryRow, 'famil
   const pn = ft ? num(ft[3]) : num(n.match(/PN\s*0*(\d+(?:\.\d+)?)/i)?.[1]);
   const sn = normSn(ft ? intOf(ft[4]) : intOf(n.match(/SN\s*(\d[\d.,]*)/i)?.[1]));
   let family: SpecFamily;
-  if (/jacking/i.test(n)) family = 'jacking_pipe';
+  if (/jacking|\bJF\s*:?\s*\d|structural|25780/i.test(n)) family = 'jacking_pipe';
   else if (/sleeve|coupling/i.test(n)) family = 'coupling';
-  else if (/structural|analysis|חבישה|מגלש/i.test(n)) family = 'other';
+  else if (/חבישה|מגלש/i.test(n)) family = 'other';
   else if (ft || /(DN|OD)\s*\d/i.test(n)) family = 'pipe';
   else family = 'other';
-  const manufacturer = /flowtite/i.test(n) ? 'Flowtite' : /amiblu/i.test(n) ? 'Amiblu' : /subor/i.test(n) ? 'Subor' : null;
-  return { family, manufacturer, dn, od, pn, sn };
+  const manufacturer = /flowtite/i.test(n) ? 'Flowtite' : /amiblu/i.test(n) ? 'Amiblu' : /hobas/i.test(n) ? 'Hobas' : null;
+  const jacking_force_t = family === 'jacking_pipe' ? parseJackingForce(n) : null;
+  return { family, manufacturer, dn, od, pn, sn, jacking_force_t };
 }
 
 /** What a quote line needs a sheet for. `null` → the line isn't a pipe (no sheet expected). */
@@ -87,7 +110,9 @@ export interface SpecTarget {
   size: number | null; // DN (pipe) / OD (jacking pipe, falls back to DN)
   pn: number | null;
   sn: number | null;
-  /** Stable key for de-duplication: family|size|pn|sn */
+  /** Required jacking force in tons (jacking lines only). */
+  jf: number | null;
+  /** Stable key for de-duplication: family|size|pn|sn|jf */
   key: string;
   label: string;
 }
@@ -112,20 +137,22 @@ export function quoteItemSpecTarget(item: { product_name?: string | null; dn_siz
   const size = family === 'jacking_pipe' ? (od ?? dn) : (dn ?? intOf(name.match(/קוטר\s*(\d+)/)?.[1]));
   const pn = num(item.pn) ?? num(name.match(/\bPN\s*0*(\d+(?:[.,]\d+)?)/i)?.[1]);
   const sn = normSn(intOf(item.sn) ?? intOf(name.match(/\bSN\s*0*(\d+)/i)?.[1]));
-  const label = `${SPEC_FAMILY_LABELS[family]} ${family === 'jacking_pipe' ? 'OD' : 'DN'}${size ?? '?'}${pn != null ? ` PN${pn}` : ''}${sn != null ? ` SN${sn.toLocaleString('en-US')}` : ''}`;
-  return { family, size, pn, sn, key: `${family}|${size ?? ''}|${pn ?? ''}|${sn ?? ''}`, label };
+  const jf = family === 'jacking_pipe' ? parseJackingForce(name) : null;
+  const label = `${SPEC_FAMILY_LABELS[family]} ${family === 'jacking_pipe' ? 'OD' : 'DN'}${size ?? '?'}${pn != null ? ` PN${pn}` : ''}${sn != null ? ` SN${sn.toLocaleString('en-US')}` : ''}${jf != null ? ` JF${jf}t` : ''}`;
+  return { family, size, pn, sn, jf, key: `${family}|${size ?? ''}|${pn ?? ''}|${sn ?? ''}|${jf ?? ''}`, label };
 }
 
 /**
  * Best library sheet for a target, or null.
- * Size must match (DN, or OD for jacking pipe — DN/OD both accepted). PN and SN
- * must match exactly when the sheet states them; a sheet that leaves PN/SN
- * empty is a generic sheet for that size and matches any. The most specific
- * sheet wins (stated PN+SN beat a generic one); ties → manufacturer named in
- * the line, then the newest.
+ * Pipe: size must match (DN, or OD). PN and SN must match exactly when the
+ * sheet states them; a sheet that leaves PN/SN empty is a generic sheet for
+ * that size and matches any. The most specific sheet wins (stated PN+SN beat a
+ * generic one); ties → manufacturer named in the line, then the newest.
+ * Jacking pipe: see matchJackingSpec.
  */
 export function matchLibrarySpec(target: SpecTarget, library: SpecLibraryRow[], productName = ''): SpecLibraryRow | null {
   if (target.size == null) return null;
+  if (target.family === 'jacking_pipe') return matchJackingSpec(target, library);
   const pname = productName.toLowerCase();
   let best: { row: SpecLibraryRow; score: number } | null = null;
   for (const row of library) {
@@ -140,6 +167,31 @@ export function matchLibrarySpec(target: SpecTarget, library: SpecLibraryRow[], 
     if (!best || score > best.score || (score === best.score && (row.created_at || '') > (best.row.created_at || ''))) {
       best = { row, score };
     }
+  }
+  return best?.row ?? null;
+}
+
+/**
+ * Jacking pipe: OD within ±5 mm (or the nominal DN exactly); SN within ±10%
+ * when both state it; PN only when both state it; the sheet's permissible
+ * jacking force must cover the line's requirement. Among candidates the one
+ * whose force is closest above the requirement wins, then the closest SN.
+ */
+function matchJackingSpec(target: SpecTarget, library: SpecLibraryRow[]): SpecLibraryRow | null {
+  const size = target.size!;
+  let best: { row: SpecLibraryRow; jfGap: number; snGap: number } | null = null;
+  for (const row of library) {
+    if (!row.active || row.family !== 'jacking_pipe') continue;
+    const odOk = row.od != null ? Math.abs(row.od - size) <= JACK_OD_TOL_MM : row.dn === size;
+    if (!odOk && row.dn !== size) continue;
+    const rowPn = num(row.pn);
+    if (rowPn != null && target.pn != null && rowPn !== target.pn) continue;
+    if (row.sn != null && target.sn != null && Math.abs(row.sn - target.sn) > target.sn * JACK_SN_TOL) continue;
+    const rowJf = num(row.jacking_force_t);
+    if (rowJf != null && target.jf != null && rowJf < target.jf * JACK_JF_SLACK) continue;
+    const jfGap = rowJf != null && target.jf != null ? Math.abs(rowJf - target.jf) : Infinity;
+    const snGap = row.sn != null && target.sn != null ? Math.abs(row.sn - target.sn) : Infinity;
+    if (!best || jfGap < best.jfGap || (jfGap === best.jfGap && snGap < best.snGap)) best = { row, jfGap, snGap };
   }
   return best?.row ?? null;
 }

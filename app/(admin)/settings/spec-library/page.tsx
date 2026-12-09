@@ -5,7 +5,9 @@
  * family + DN/OD + PN + SN — a draft quote auto-attaches the sheet matching
  * each pipe line (lib/spec-library.ts). Cells are edited in place; a sheet is
  * never deleted, only marked inactive (it may back attachments of issued
- * quotes). Upload parses DN/OD/PN/SN from the file name for review.
+ * quotes). Upload (button or drag-and-drop anywhere on the page) parses
+ * DN/OD/PN/SN/JF from the file name for review. Jacking pipes also carry the
+ * permissible jacking force (JF, tons) — they are matched on OD + JF + SN.
  * RLS: read with projects/marketing view, write with projects or settings edit.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -14,14 +16,19 @@ import { createClient } from '@/lib/supabase/client';
 import { usePermissions } from '@/lib/auth/permissions-context';
 import Icon from '@/components/ui/Icon';
 import EditableCell from '@/components/ui/EditableCell';
-import { safeExt } from '@/lib/dropped-files';
+import { safeExt, filesFromDrop, materializeFiles, EMPTY_DROP_HINT } from '@/lib/dropped-files';
 import {
   SPEC_FAMILY_LABELS, SPEC_MANUFACTURERS, parseSpecFileName, type SpecFamily, type SpecLibraryRow,
 } from '@/lib/spec-library';
 
 const FAMILY_OPTIONS = (Object.keys(SPEC_FAMILY_LABELS) as SpecFamily[]).map((f) => ({ value: f, label: SPEC_FAMILY_LABELS[f] }));
 const MANUFACTURER_OPTIONS = [{ value: '', label: '—' }, ...SPEC_MANUFACTURERS.map((m) => ({ value: m, label: m }))];
-const NUMERIC_FIELDS = new Set(['dn', 'od', 'pn', 'sn']);
+/** Keep a legacy value (e.g. a deactivated Subor sheet) visible in its own select. */
+const manufacturerOptions = (current: string | null) =>
+  current && !SPEC_MANUFACTURERS.includes(current) ? [...MANUFACTURER_OPTIONS, { value: current, label: current }] : MANUFACTURER_OPTIONS;
+const NUMERIC_FIELDS = new Set(['dn', 'od', 'pn', 'sn', 'jacking_force_t']);
+const DECIMAL_FIELDS = new Set(['pn', 'jacking_force_t']);
+const ACCEPTED = /\.(pdf|png|jpe?g)$/i;
 
 const norm = (s: any) => String(s ?? '').trim().toLowerCase();
 
@@ -35,6 +42,8 @@ export default function SpecLibraryPage() {
   const [showInactive, setShowInactive] = useState(false);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepth = useRef(0);
 
   async function load() {
     const { data, error } = await supabase.from('spec_library').select('*');
@@ -48,7 +57,7 @@ export default function SpecLibraryPage() {
     const t = norm(q);
     const famOrder = (f: string) => ['pipe', 'jacking_pipe', 'coupling', 'other'].indexOf(f);
     return rows
-      .filter((r) => !t || [r.title, r.file_name, r.manufacturer, r.notes, r.dn && `dn${r.dn}`, r.od && `od${r.od}`, r.pn && `pn${r.pn}`, r.sn && `sn${r.sn}`]
+      .filter((r) => !t || [r.title, r.file_name, r.manufacturer, r.notes, r.dn && `dn${r.dn}`, r.od && `od${r.od}`, r.pn && `pn${r.pn}`, r.sn && `sn${r.sn}`, r.jacking_force_t && `jf${r.jacking_force_t}`]
         .some((v) => norm(v).includes(t)))
       .sort((a, b) => famOrder(a.family) - famOrder(b.family)
         || ((a.dn ?? a.od ?? 0) - (b.dn ?? b.od ?? 0))
@@ -62,7 +71,7 @@ export default function SpecLibraryPage() {
     let value: any = raw.trim() || null;
     if (field === 'title' && !value) return 'שם המפרט הוא שדה חובה';
     if (value != null && NUMERIC_FIELDS.has(field)) {
-      const n = field === 'pn' ? parseFloat(String(value).replace(',', '.')) : parseInt(String(value).replace(/[^\d]/g, ''), 10);
+      const n = DECIMAL_FIELDS.has(field) ? parseFloat(String(value).replace(',', '.')) : parseInt(String(value).replace(/[^\d]/g, ''), 10);
       if (isNaN(n)) return 'יש להזין מספר';
       value = field === 'sn' && n > 0 && n < 1000 ? n * 1000 : n; // SN10 → 10000
     }
@@ -92,8 +101,11 @@ export default function SpecLibraryPage() {
     });
   }
 
-  async function upload(fileList: FileList | null) {
-    const files = Array.from(fileList || []); // snapshot before the input is cleared
+  async function upload(fileList: FileList | File[] | null) {
+    const all = Array.from(fileList || []); // snapshot before the input is cleared
+    const files = all.filter((f) => ACCEPTED.test(f.name) || /^(application\/pdf|image\/(png|jpe?g))$/.test(f.type));
+    const skipped = all.filter((f) => !files.includes(f)).map((f) => f.name);
+    if (skipped.length) alert('קבצים שלא נקלטו (רק PDF / PNG / JPG):\n' + skipped.join('\n'));
     if (!files.length) return;
     setUploading(true);
     const { data: { user } } = await supabase.auth.getUser();
@@ -121,7 +133,39 @@ export default function SpecLibraryPage() {
     await load();
   }
 
-  const num = (r: SpecLibraryRow, field: 'dn' | 'od' | 'pn' | 'sn') => (
+  // ── Drag-and-drop anywhere on the page (same pattern as the cost-input cards) ──
+  const canDrop = canEdit && !uploading;
+  function onDragEnter(e: React.DragEvent) {
+    if (!canDrop || !e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragOver(true);
+  }
+  function onDragOver(e: React.DragEvent) {
+    if (!canDrop || !e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  }
+  function onDragLeave(e: React.DragEvent) {
+    if (!canDrop || !e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragOver(false);
+  }
+  async function onDrop(e: React.DragEvent) {
+    if (!canDrop || !e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragOver(false);
+    const files = filesFromDrop(e.dataTransfer);
+    if (!files.length) { alert(`הגרירה לא העבירה קובץ. ${EMPTY_DROP_HINT}`); return; }
+    // Read the bytes NOW — WebKit invalidates cross-app drag blobs fast.
+    const { stable, empty } = await materializeFiles(files);
+    if (empty.length) alert(`הקבצים הבאים הגיעו ריקים מהגרירה: ${empty.join(', ')}. ${EMPTY_DROP_HINT}`);
+    if (stable.length) await upload(stable);
+  }
+
+  const num = (r: SpecLibraryRow, field: 'dn' | 'od' | 'pn' | 'sn' | 'jacking_force_t') => (
     <EditableCell
       value={r[field] != null ? String(r[field]) : ''}
       display={r[field] != null ? (field === 'sn' ? Number(r[field]).toLocaleString('en-US') : String(r[field])) : ''}
@@ -147,13 +191,16 @@ export default function SpecLibraryPage() {
             canEdit={canEdit} onSave={(v) => saveField(r, 'family', v)} />
         </td>
         <td className="py-2 px-3">
-          <EditableCell value={r.manufacturer || ''} type="select" options={MANUFACTURER_OPTIONS}
+          <EditableCell value={r.manufacturer || ''} type="select" options={manufacturerOptions(r.manufacturer)}
             canEdit={canEdit} onSave={(v) => saveField(r, 'manufacturer', v)} />
         </td>
         <td className="py-2 px-3 font-mono">{num(r, 'dn')}</td>
         <td className="py-2 px-3 font-mono">{num(r, 'od')}</td>
         <td className="py-2 px-3 font-mono">{num(r, 'pn')}</td>
         <td className="py-2 px-3 font-mono">{num(r, 'sn')}</td>
+        <td className="py-2 px-3 font-mono">
+          {r.family === 'jacking_pipe' ? num(r, 'jacking_force_t') : <span className="text-neutral-300">—</span>}
+        </td>
         <td className="py-2 px-3">
           <EditableCell value={r.notes || ''} width="w-56" placeholder="הערה" canEdit={canEdit} onSave={(v) => saveField(r, 'notes', v)} />
           {incomplete && <div className="text-[11px] text-warning mt-0.5">חסר DN/OD — לא ישמש לזיהוי</div>}
@@ -183,6 +230,7 @@ export default function SpecLibraryPage() {
         <th className="py-2 px-3 text-right font-medium">OD</th>
         <th className="py-2 px-3 text-right font-medium">PN</th>
         <th className="py-2 px-3 text-right font-medium">SN</th>
+        <th className="py-2 px-3 text-right font-medium" title="כוח דחיקה מותר בטון — לצנרת דחיקה">כוח דחיקה (טון)</th>
         <th className="py-2 px-3 text-right font-medium">הערות</th>
         <th className="py-2 px-3 text-right font-medium">סטטוס</th>
       </tr>
@@ -190,13 +238,22 @@ export default function SpecLibraryPage() {
   );
 
   return (
-    <div className="p-6 max-w-7xl mx-auto" dir="rtl">
+    <div className="p-6 max-w-7xl mx-auto relative min-h-[70vh]" dir="rtl"
+      onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+      {dragOver && (
+        <div className="pointer-events-none absolute inset-2 z-20 rounded-lg border-2 border-dashed border-primary bg-primary-50 flex items-center justify-center">
+          <div className="text-primary font-medium flex items-center gap-2">
+            <Icon name="spec" size={22} /> שחרר כאן כדי להוסיף את המפרטים למאגר (PDF / PNG / JPG)
+          </div>
+        </div>
+      )}
       <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-content-strong"><Icon name="spec" size={24} /> מאגר מפרטים טכניים</h1>
           <p className="text-sm text-content-muted mt-1 max-w-2xl">
             הצעת מחיר בטיוטה מצרפת אוטומטית את המפרט שתואם לכל שורת צינור לפי קוטר, לחץ (PN) וקשיחות (SN).
-            מפרט שבו PN או SN ריקים נחשב כללי לאותו קוטר. {canEdit && 'לחץ על תא כדי לערוך · מפרט לא נמחק — מסמנים "לא פעיל".'}
+            מפרט שבו PN או SN ריקים נחשב כללי לאותו קוטר. צנרת דחיקה מזוהה לפי OD, כוח דחיקה (JF) ו-SN.
+            {canEdit && ' לחץ על תא כדי לערוך · גרור קבצי מפרט לכל מקום בדף כדי להעלות · מפרט לא נמחק — מסמנים "לא פעיל".'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -226,7 +283,7 @@ export default function SpecLibraryPage() {
               <tbody>
                 {active.map(row)}
                 {active.length === 0 && (
-                  <tr><td colSpan={9} className="py-6 text-center text-content-muted">אין מפרטים פעילים{q ? ' שתואמים לחיפוש' : ''}</td></tr>
+                  <tr><td colSpan={10} className="py-6 text-center text-content-muted">אין מפרטים פעילים{q ? ' שתואמים לחיפוש' : ''}</td></tr>
                 )}
               </tbody>
             </table>
