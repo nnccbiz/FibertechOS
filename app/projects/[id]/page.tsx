@@ -394,12 +394,21 @@ export default function ProjectDetailPage() {
 
   async function deleteProjectDrawing(attId: string) {
     const att = projectAttachments.find((a) => a.id === attId);
-    if (att?.file_url) {
-      let storagePath = att.file_url;
-      if (storagePath.startsWith('http')) { const m = storagePath.match(/project-files\/(.+)$/); if (m) storagePath = m[1]; }
-      await supabase.storage.from('project-files').remove([storagePath]);
-    }
     await supabase.from('attachments').delete().eq('id', attId);
+    if (att?.file_url) {
+      // The same storage object can back several rows — a spec attached from the
+      // spec library, a pricing copied to another project. Only remove the blob
+      // when nothing references it any more.
+      const [{ data: refs }, { data: libRefs }] = await Promise.all([
+        supabase.from('attachments').select('id').eq('file_url', att.file_url).limit(1),
+        supabase.from('spec_library').select('id').eq('file_url', att.file_url).limit(1),
+      ]);
+      if (!refs?.length && !libRefs?.length) {
+        let storagePath = att.file_url;
+        if (storagePath.startsWith('http')) { const m = storagePath.match(/project-files\/(.+)$/); if (m) storagePath = m[1]; }
+        await supabase.storage.from('project-files').remove([storagePath]);
+      }
+    }
     setProjectAttachments((prev) => prev.filter((a) => a.id !== attId));
     setAttachmentVersion((v) => v + 1);
   }
@@ -1319,7 +1328,7 @@ Do NOT return JSON — return plain text only. Write a professional summary.`;
 
         {/* Pricing & Quotes — extracted to PricingSection component */}
         <div id="pricing" style={{ scrollMarginTop: '80px' }}>
-          <PricingSection projectId={params.id as string} attachmentVersion={attachmentVersion} />
+          <PricingSection projectId={params.id as string} attachmentVersion={attachmentVersion} onDocsChanged={load} />
         </div>
 
         {/* Purchase orders — created in /procurement, tracked in /import */}
