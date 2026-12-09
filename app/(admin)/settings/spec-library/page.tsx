@@ -69,8 +69,13 @@ export default function SpecLibraryPage() {
   const [rows, setRows] = useState<SpecLibraryRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState('');
-  const [filters, setFilters] = useState<Partial<Record<FilterKey, string>>>({});
-  const setFilter = (k: FilterKey, v: string) => setFilters((f) => { const n = { ...f }; if (v) n[k] = v; else delete n[k]; return n; });
+  /** Select columns hold a multi-select (row matches ANY picked value); text columns a "contains" string. */
+  const [filters, setFilters] = useState<Partial<Record<FilterKey, string | string[]>>>({});
+  const setFilter = (k: FilterKey, v: string | string[]) => setFilters((f) => {
+    const n = { ...f };
+    if (Array.isArray(v) ? v.length : v) n[k] = v; else delete n[k];
+    return n;
+  });
   const activeFilterCount = Object.keys(filters).length;
   const [showInactive, setShowInactive] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -92,8 +97,8 @@ export default function SpecLibraryPage() {
     const t = norm(q);
     const famOrder = (f: string) => ['pipe', 'relining_pipe', 'jacking_pipe', 'coupling', 'other'].indexOf(f);
     return rows
-      .filter((r) => (Object.entries(filters) as [FilterKey, string][]).every(([k, v]) =>
-        SELECT_FILTERS.includes(k) ? cellKey(r, k) === v : norm(k === 'title' ? `${r.title} ${r.file_name}` : (r as any)[k]).includes(norm(v))))
+      .filter((r) => (Object.entries(filters) as [FilterKey, string | string[]][]).every(([k, v]) =>
+        Array.isArray(v) ? v.includes(cellKey(r, k)) : norm(k === 'title' ? `${r.title} ${r.file_name}` : (r as any)[k]).includes(norm(v))))
       .filter((r) => !t || [r.title, r.file_name, r.manufacturer, r.notes, r.dn && `dn${r.dn}`, r.od && `od${r.od}`, r.pn && `pn${r.pn}`, r.sn && `sn${r.sn}`, r.jacking_force_t && `jf${r.jacking_force_t}`]
         .some((v) => norm(v).includes(t)))
       .sort((a, b) => famOrder(a.family) - famOrder(b.family)
@@ -322,14 +327,11 @@ export default function SpecLibraryPage() {
 
   const th = 'py-2 px-3 font-medium align-bottom';
   const selectFilter = (k: FilterKey) => (
-    <select value={filters[k] ?? ''} onChange={(e) => setFilter(k, e.target.value)}
-      className={`w-full min-w-[4.5rem] border rounded px-1 py-0.5 text-[12px] font-normal bg-white focus:outline-none focus:border-primary ${filters[k] ? 'border-primary text-primary' : 'border-line-subtle text-content-body'}`}>
-      <option value="">הכל</option>
-      {filterOptions[k]?.map((v) => <option key={v} value={v}>{filterLabel(k, v)}</option>)}
-    </select>
+    <MultiFilter options={filterOptions[k] || []} label={(v) => filterLabel(k, v)}
+      value={(filters[k] as string[] | undefined) ?? []} onChange={(v) => setFilter(k, v)} />
   );
   const textFilter = (k: FilterKey, ph: string) => (
-    <input value={filters[k] ?? ''} onChange={(e) => setFilter(k, e.target.value)} placeholder={ph}
+    <input value={(filters[k] as string | undefined) ?? ''} onChange={(e) => setFilter(k, e.target.value)} placeholder={ph}
       className={`w-full border rounded px-1.5 py-0.5 text-[12px] font-normal focus:outline-none focus:border-primary ${filters[k] ? 'border-primary' : 'border-line-subtle'}`} />
   );
   const head = (
@@ -450,5 +452,83 @@ export default function SpecLibraryPage() {
         </>
       )}
     </div>
+  );
+}
+
+/**
+ * Header multi-select filter: a compact button ("הכל" / the one value / "N נבחרו")
+ * opening a checkbox list. The popover is position:fixed so it escapes the
+ * table's overflow container; closes on outside click, Escape or scroll.
+ */
+function MultiFilter({ options, value, onChange, label }: {
+  options: string[]; value: string[]; onChange: (v: string[]) => void; label: (v: string) => string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number; width: number; maxH: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const r = btnRef.current?.getBoundingClientRect();
+      if (!r) return;
+      const width = Math.max(r.width, 150);
+      const below = window.innerHeight - r.bottom - 8;
+      const above = r.top - 8;
+      const up = below < 200 && above > below;
+      const maxH = Math.min(300, up ? above : below);
+      const left = Math.min(Math.max(8, r.right - width), window.innerWidth - width - 8);
+      setPos({ top: up ? r.top - maxH - 4 : r.bottom + 4, left, width, maxH });
+    };
+    place();
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!popRef.current?.contains(t) && !btnRef.current?.contains(t)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    const onScroll = (e: Event) => { if (!popRef.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', place);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', place);
+    };
+  }, [open]);
+
+  const toggle = (v: string) => onChange(value.includes(v) ? value.filter((x) => x !== v) : [...value, v]);
+  const summary = value.length === 0 ? 'הכל' : value.length === 1 ? label(value[0]) : `${value.length} נבחרו`;
+
+  return (
+    <>
+      <button ref={btnRef} type="button" onClick={() => setOpen((o) => !o)}
+        className={`w-full min-w-[4.5rem] flex items-center justify-between gap-1 border rounded px-1.5 py-0.5 text-[12px] font-normal bg-white focus:outline-none focus:border-primary ${value.length ? 'border-primary text-primary' : 'border-line-subtle text-content-body'}`}>
+        <span className="truncate" dir="auto">{summary}</span>
+        <span className="text-[9px] text-content-muted">▾</span>
+      </button>
+      {open && pos && (
+        <div ref={popRef} dir="rtl" style={{ position: 'fixed', top: pos.top, left: pos.left, width: pos.width, maxHeight: pos.maxH }}
+          className="z-50 bg-white border border-line-strong rounded-md shadow-md flex flex-col text-[12px] font-normal text-content-body">
+          <div className="flex items-center justify-between px-2 py-1 border-b border-line-subtle">
+            <button type="button" onClick={() => onChange(options)} className="text-azure hover:underline">בחר הכל</button>
+            <button type="button" onClick={() => onChange([])} disabled={!value.length}
+              className="text-azure hover:underline disabled:text-neutral-300 disabled:no-underline">נקה</button>
+          </div>
+          <div className="overflow-y-auto py-1">
+            {options.length === 0 && <div className="px-2 py-1 text-content-muted">אין ערכים</div>}
+            {options.map((v) => (
+              <label key={v} className="flex items-center gap-2 px-2 py-1 cursor-pointer hover:bg-neutral-50">
+                <input type="checkbox" checked={value.includes(v)} onChange={() => toggle(v)} className="accent-primary" />
+                <span dir="auto">{label(v)}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
   );
 }
