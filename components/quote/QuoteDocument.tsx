@@ -21,6 +21,7 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } f
 import { parsePipeSpec, isLengthBased } from '@/lib/pricing';
 import { CURRENCY_SYMBOLS } from '@/lib/exchange-rate';
 import { quoteFormLabel } from '@/lib/doc-control';
+import { SPEC_LENGTH_NOTE, showSpecLengthNote } from '@/lib/spec-library';
 
 type CBlock = { type: 'heading' | 'clause'; title?: string; clause?: { num: number; text: string } };
 
@@ -281,6 +282,9 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
   const quoteDate = quoteDateSource.toLocaleDateString('he-IL');
   // ISO document control: form B-76 + the edition in force on the quote's date.
   const formLabel = quoteFormLabel(quoteDateSource);
+  // Spec pages carry the "unit length is illustrative" note — only on quotes
+  // dated from its introduction, so already-issued quotes print as they were sent.
+  const specLengthNote = showSpecLengthNote(quoteDateSource);
   const validUntil = quote.valid_until ? new Date(quote.valid_until).toLocaleDateString('he-IL') : '';
   const hasAnyDiscount = items.some((i) => (parseFloat(i.discount_pct) || 0) > 0);
 
@@ -731,13 +735,13 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
               </div>
 
               {pIdx + 1 === attachmentInsertIdx && attachmentPages.map((page, idx) => (
-                <AttachmentPageBlock key={`${page.attId}-${page.pageNum}`} page={page} pageNum={attachmentInsertIdx + 1 + idx} quoteNumber={quote.quote_number} PageMeta={PageMeta} />
+                <AttachmentPageBlock key={`${page.attId}-${page.pageNum}`} page={page} pageNum={attachmentInsertIdx + 1 + idx} quoteNumber={quote.quote_number} PageMeta={PageMeta} lengthNote={specLengthNote} />
               ))}
             </React.Fragment>
           ))}
 
           {attachmentInsertIdx === renderPages.length && attachmentPages.map((page, idx) => (
-            <AttachmentPageBlock key={`tail-${page.attId}-${page.pageNum}`} page={page} pageNum={renderPages.length + 1 + idx} quoteNumber={quote.quote_number} PageMeta={PageMeta} />
+            <AttachmentPageBlock key={`tail-${page.attId}-${page.pageNum}`} page={page} pageNum={renderPages.length + 1 + idx} quoteNumber={quote.quote_number} PageMeta={PageMeta} lengthNote={specLengthNote} />
           ))}
         </div>
       </div>
@@ -775,9 +779,9 @@ const QuoteDocument = forwardRef<QuoteDocumentHandle, QuoteDocumentData>(functio
 export default QuoteDocument;
 
 function AttachmentPageBlock({
-  page, pageNum, quoteNumber, PageMeta,
+  page, pageNum, quoteNumber, PageMeta, lengthNote = false,
 }: {
-  page: QuoteAttachmentPage; pageNum: number; quoteNumber: string; PageMeta: (props: { pageNum: number }) => JSX.Element;
+  page: QuoteAttachmentPage; pageNum: number; quoteNumber: string; PageMeta: (props: { pageNum: number }) => JSX.Element; lengthNote?: boolean;
 }) {
   const isSpec = page.fileType === 'spec';
   const headerTitle = isSpec ? 'מפרט טכני' : 'שרטוט הפרויקט';
@@ -799,6 +803,11 @@ function AttachmentPageBlock({
       <div className="flex-1 flex items-center justify-center px-6 min-h-0">
         <img src={page.dataUrl} alt={page.fileName} className="max-w-full max-h-full object-contain" />
       </div>
+      {isSpec && lengthNote && (
+        <p className="mx-8 mb-2 mt-1 px-3 py-1.5 border-r-4 border-warning bg-warning-soft text-[11px] text-content-strong" dir="rtl">
+          {SPEC_LENGTH_NOTE}
+        </p>
+      )}
       <div className="bg-neutral-100 px-10 py-4 text-center" dir="rtl">
         <FooterInfo />
         <PageMeta pageNum={pageNum} />

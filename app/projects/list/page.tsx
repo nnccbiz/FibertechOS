@@ -10,6 +10,7 @@ import Icon from '@/components/ui/Icon';
 interface ProjectDetail {
   project_id: string;
   delivery_months_list: string | null;
+  winning_contractor?: string | null;
 }
 
 interface Project {
@@ -95,7 +96,7 @@ export default function ProjectsListPage() {
       setLoading(true);
       const [projRes, detRes] = await Promise.all([
         supabase.from('projects').select('*').order('serial_number', { ascending: true }),
-        supabase.from('project_details').select('project_id, delivery_months_list'),
+        supabase.from('project_details').select('project_id, delivery_months_list, winning_contractor'),
       ]);
 
       if (projRes.data) setProjects(projRes.data);
@@ -123,11 +124,17 @@ export default function ProjectsListPage() {
       setSortAsc(!sortAsc);
     } else {
       setSortField(field);
-      setSortAsc(field === 'name' || field === 'developer_name' || field === 'planning_office');
+      setSortAsc(field === 'name' || field === 'developer_name' || field === 'planning_office' || field === 'winning_contractor');
     }
   }
 
   function compareProjects(a: Project, b: Project, field: string, asc: boolean) {
+    if (field === 'winning_contractor') {
+      // Empty contractors always sink to the bottom, whatever the direction.
+      const av = contractorOf(a.id), bv = contractorOf(b.id);
+      if (!av || !bv) return av === bv ? 0 : av ? -1 : 1;
+      return asc ? av.localeCompare(bv, 'he') : bv.localeCompare(av, 'he');
+    }
     const f = field as keyof Project;
     let aVal = a[f] ?? '';
     let bVal = b[f] ?? '';
@@ -137,6 +144,60 @@ export default function ProjectsListPage() {
     aVal = String(aVal);
     bVal = String(bVal);
     return asc ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
+  }
+
+  /** project_details.winning_contractor — the same field as "קבלן זוכה" on the project card. */
+  function contractorOf(projectId: string): string {
+    return projectDetails.find((d) => d.project_id === projectId)?.winning_contractor?.trim() || '';
+  }
+  /** Distinct contractor names already in use — offered as suggestions while typing. */
+  const contractorNames = Array.from(new Set(projectDetails.map((d) => d.winning_contractor?.trim()).filter(Boolean) as string[]))
+    .sort((a, b) => a.localeCompare(b, 'he'));
+
+  async function saveContractor(projectId: string, raw: string) {
+    setEditingCell(null);
+    const value = raw.trim() || null;
+    if ((value || '') === contractorOf(projectId)) return;
+    const supabase = createClient();
+    setProjectDetails((prev) => prev.some((d) => d.project_id === projectId)
+      ? prev.map((d) => d.project_id === projectId ? { ...d, winning_contractor: value } : d)
+      : [...prev, { project_id: projectId, delivery_months_list: null, winning_contractor: value }]);
+    const { data: existing, error: selErr } = await supabase.from('project_details').select('id').eq('project_id', projectId).maybeSingle();
+    const { error } = selErr ? { error: selErr } : existing
+      ? await supabase.from('project_details').update({ winning_contractor: value }).eq('project_id', projectId)
+      : await supabase.from('project_details').insert({ project_id: projectId, winning_contractor: value });
+    if (error) {
+      alert(`השמירה נכשלה: ${error.message}`);
+      await fetchData();
+      return;
+    }
+    // A DB trigger stamps the parent project's last_updated_at — mirror it locally.
+    setProjects((prev) => prev.map((p) => p.id === projectId ? { ...p, last_updated_at: new Date().toISOString() } : p));
+  }
+
+  function contractorCell(project: Project) {
+    const editing = editingCell?.id === project.id && editingCell?.field === 'winning_contractor';
+    const name = contractorOf(project.id);
+    return (
+      <td className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+        {editing ? (
+          <input type="text" value={editValue} list="winning-contractors" autoFocus
+            onChange={(e) => setEditValue(e.target.value)}
+            onBlur={() => saveContractor(project.id, editValue)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') saveContractor(project.id, editValue);
+              else if (e.key === 'Escape') setEditingCell(null);
+            }}
+            placeholder="שם הקבלן"
+            className="w-36 border border-primary rounded px-1 py-0.5 text-sm focus:outline-none" />
+        ) : (
+          <span className={`cursor-pointer hover:text-primary ${name ? 'text-content-body' : 'text-[12px] text-neutral-400'}`}
+            onClick={() => startEdit(project.id, 'winning_contractor', name)}>
+            {name || '+ הוסף'}
+          </span>
+        )}
+      </td>
+    );
   }
 
   const activeProjects = projects.filter((p) => !TERMINAL_STATUSES.includes(p.realization_status));
@@ -150,7 +211,7 @@ export default function ProjectsListPage() {
         const is100 = prob === 100;
         if (!((probFilter.has('100') && is100) || (probFilter.has('under100') && !is100))) return false;
       }
-      if (search && !p.name?.includes(search) && !p.developer_name?.includes(search)) return false;
+      if (search && !p.name?.includes(search) && !p.developer_name?.includes(search) && !contractorOf(p.id).includes(search)) return false;
       return true;
     })
     .sort((a, b) => compareProjects(a, b, sortField, sortAsc));
@@ -158,7 +219,7 @@ export default function ProjectsListPage() {
   const archivedFiltered = archivedProjects
     .filter((p) => {
       if (archFilter.size > 0 && !archFilter.has(p.realization_status)) return false;
-      if (search && !p.name?.includes(search) && !p.developer_name?.includes(search)) return false;
+      if (search && !p.name?.includes(search) && !p.developer_name?.includes(search) && !contractorOf(p.id).includes(search)) return false;
       return true;
     })
     .sort((a, b) => compareProjects(a, b, archSortField, archSortAsc));
@@ -170,7 +231,7 @@ export default function ProjectsListPage() {
       setArchSortAsc(!archSortAsc);
     } else {
       setArchSortField(field);
-      setArchSortAsc(field === 'name' || field === 'developer_name' || field === 'planning_office');
+      setArchSortAsc(field === 'name' || field === 'developer_name' || field === 'planning_office' || field === 'winning_contractor');
     }
   }
 
@@ -282,13 +343,16 @@ export default function ProjectsListPage() {
         </header>
 
         <div className="px-4 md:px-6 py-5">
+          <datalist id="winning-contractors">
+            {contractorNames.map((n) => <option key={n} value={n} />)}
+          </datalist>
           {/* Filters row */}
           <div className="flex flex-wrap items-center gap-3 mb-4">
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="חיפוש פרויקט או יזם..."
+              placeholder="חיפוש פרויקט, יזם או קבלן..."
               className="border border-line-subtle rounded-lg px-3 py-2 text-sm w-48 focus:outline-none focus:ring-2 focus:ring-primary-100 focus:border-primary"
             />
             <div className="flex gap-1 flex-wrap">
@@ -350,6 +414,7 @@ export default function ProjectsListPage() {
                         { key: 'last_updated_at', label: 'עדכון', align: 'right' },
                         { key: 'developer_name', label: 'יזם', align: 'right' },
                         { key: 'planning_office', label: 'משרד תכנון', align: 'right' },
+                        { key: 'winning_contractor', label: 'קבלן זוכה', align: 'right' },
                         { key: 'name', label: 'שם פרויקט', align: 'right', minW: true },
                         { key: 'description', label: 'תיאור', align: 'right' },
                         { key: 'probability_percent', label: 'הסתברות', align: 'center' },
@@ -391,6 +456,7 @@ export default function ProjectsListPage() {
                           </td>
                           <td className="py-2 px-2 text-content-body whitespace-nowrap">{project.developer_name || '—'}</td>
                           <td className="py-2 px-2 text-content-body whitespace-nowrap">{project.planning_office || '—'}</td>
+                          {contractorCell(project)}
                           <td className="py-2 px-2 font-semibold text-content-strong">{project.name}</td>
                           <td className="py-2 px-2 text-content-muted max-w-[150px] truncate">{project.description || '—'}</td>
                           <td className="py-2 px-2 text-center" onClick={(e) => e.stopPropagation()}>
@@ -494,7 +560,7 @@ export default function ProjectsListPage() {
                   </tbody>
                   <tfoot>
                     <tr className="bg-neutral-50 border-t-2 border-line-subtle">
-                      <td colSpan={10} className="py-2.5 px-2 text-sm font-bold text-content-body sticky right-0 bg-neutral-50 z-10">
+                      <td colSpan={11} className="py-2.5 px-2 text-sm font-bold text-content-body sticky right-0 bg-neutral-50 z-10">
                         סה"כ: {formatILS(totalValue)}
                       </td>
                       <td></td>
@@ -555,6 +621,7 @@ export default function ProjectsListPage() {
                             { key: 'last_updated_at', label: 'עדכון', align: 'right' },
                             { key: 'developer_name', label: 'יזם', align: 'right' },
                             { key: 'planning_office', label: 'משרד תכנון', align: 'right' },
+                            { key: 'winning_contractor', label: 'קבלן זוכה', align: 'right' },
                             { key: 'name', label: 'שם פרויקט', align: 'right', minW: true },
                             { key: 'description', label: 'תיאור', align: 'right' },
                             { key: 'order_value', label: 'סך הפרויקט', align: 'right' },
@@ -591,6 +658,7 @@ export default function ProjectsListPage() {
                             </td>
                             <td className="py-2 px-2 text-content-body whitespace-nowrap">{project.developer_name || '—'}</td>
                             <td className="py-2 px-2 text-content-body whitespace-nowrap">{project.planning_office || '—'}</td>
+                            {contractorCell(project)}
                             <td className="py-2 px-2 font-semibold text-content-body">{project.name}</td>
                             <td className="py-2 px-2 text-content-muted max-w-[150px] truncate">{project.description || '—'}</td>
                             <td className="py-2 px-2 whitespace-nowrap text-content-body">{formatILS(project.order_value)}</td>
@@ -616,7 +684,7 @@ export default function ProjectsListPage() {
                       </tbody>
                       <tfoot>
                         <tr className="bg-neutral-50 border-t-2 border-line-subtle">
-                          <td colSpan={9} className="py-2.5 px-2 text-sm font-bold text-content-body sticky right-0 bg-neutral-50 z-10">
+                          <td colSpan={11} className="py-2.5 px-2 text-sm font-bold text-content-body sticky right-0 bg-neutral-50 z-10">
                             סה"כ בארכיון: {formatILS(archivedTotal)}
                           </td>
                         </tr>

@@ -10,6 +10,7 @@ import { createClient } from '@/lib/supabase/client';
 import { filesFromDrop, materializeFiles, safeExt, EMPTY_DROP_HINT } from '@/lib/dropped-files';
 import { isFieldWorksOn } from '@/lib/field-works-terms';
 import { CONTRACT_SECTIONS } from '@/lib/contract-terms';
+import { matchQuoteItems } from '@/lib/spec-library';
 import CustomerForm from '@/components/customers/CustomerForm';
 import SearchableSelect from '@/components/ui/SearchableSelect';
 import { Modal } from '@/components/ui/Modal';
@@ -269,7 +270,7 @@ const ORDER_STATUS_MAP: Record<string, { label: string; color: string }> = {
   cancelled: { label: 'בוטלה', color: 'bg-danger-soft text-danger' },
 };
 
-export default function PricingSection({ projectId, attachmentVersion = 0 }: { projectId: string; attachmentVersion?: number }) {
+export default function PricingSection({ projectId, attachmentVersion = 0, onDocsChanged }: { projectId: string; attachmentVersion?: number; onDocsChanged?: () => void }) {
   const p = usePricing(projectId);
 
   // When the parent uploads a new spec/drawing it bumps attachmentVersion;
@@ -301,7 +302,7 @@ export default function PricingSection({ projectId, attachmentVersion = 0 }: { p
       {p.pricingTab === 'costs' && <CostsTab p={p} />}
 
       {/* QUOTES TAB */}
-      {p.pricingTab === 'quotes' && <QuotesTab p={p} />}
+      {p.pricingTab === 'quotes' && <QuotesTab p={p} onDocsChanged={onDocsChanged} />}
 
       {/* ORDERS TAB */}
       {p.pricingTab === 'orders' && <OrdersTab p={p} projectId={projectId} />}
@@ -560,6 +561,84 @@ function CostInputCard({ ci, p }: { ci: any; p: ReturnType<typeof usePricing> })
         </div>
       )}
       {copyOpen && <CopyToProjectModal ci={ci} p={p} onClose={() => setCopyOpen(false)} />}
+    </div>
+  );
+}
+
+// "העלה מפרט משלי" — a spec of my own for this quote (instead of / besides the
+// library sheet). Saved as a project spec and ticked for this quote.
+function OwnSpecUpload({ quoteId, p, onUploaded }: { quoteId: string; p: ReturnType<typeof usePricing>; onUploaded?: () => void }) {
+  const ref = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  async function onPick(list: FileList | null) {
+    const files = Array.from(list || []); // snapshot — the input is cleared right after
+    if (!files.length) return;
+    setBusy(true);
+    let any = false;
+    for (const f of files) any = (await p.uploadQuoteSpec(quoteId, f)) || any;
+    setBusy(false);
+    if (any) onUploaded?.();
+  }
+  return (
+    <>
+      <input ref={ref} type="file" multiple accept=".pdf,.png,.jpg,.jpeg" className="hidden"
+        onChange={(e) => { onPick(e.target.files); e.target.value = ''; }} />
+      <button type="button" disabled={busy} onClick={() => ref.current?.click()}
+        className="text-[11px] bg-white border border-line-strong text-content-body px-2 py-0.5 rounded-md hover:border-primary hover:text-primary disabled:opacity-50 inline-flex items-center gap-1">
+        <Icon name="spec" size={13} /> {busy ? 'מעלה…' : 'העלה מפרט משלי'}
+      </button>
+    </>
+  );
+}
+
+// Spec-library status for a draft quote: sheets in the library that match the
+// quote's pipe lines but aren't attached (one-click attach), and pipe specs the
+// library has no sheet for (→ add one in /settings/spec-library).
+function SpecLibraryHint({ q, items, p }: { q: any; items: any[]; p: ReturnType<typeof usePricing> }) {
+  const [busy, setBusy] = useState(false);
+  // "Not needed" (e.g. the user attached a spec of their own) — remembered per
+  // quote in this browser only; purely a display convenience.
+  const dismissKey = `spec-hint-dismissed:${q.id}`;
+  const [dismissed, setDismissed] = useState(() => {
+    try { return typeof window !== 'undefined' && window.localStorage.getItem(dismissKey) === '1'; } catch { return false; }
+  });
+  const { matched, missing } = matchQuoteItems(items, p.specLibrary);
+  const linkedUrls = new Set(
+    (p.quoteDrawings[q.id] || [])
+      .map((id) => p.projectDrawings.find((d: any) => d.id === id)?.file_url)
+      .filter(Boolean),
+  );
+  const unattached = matched.filter((r) => !linkedUrls.has(r.file_url));
+  if (dismissed || (!unattached.length && !missing.length)) return null;
+  const dismiss = () => {
+    try { window.localStorage.setItem(dismissKey, '1'); } catch { /* private mode */ }
+    setDismissed(true);
+  };
+  const dismissBtn = (
+    <button onClick={dismiss} title="לא צריך — הסתר להצעה זו" className="text-content-muted hover:text-content-strong text-[12px] px-1">הסתר ✕</button>
+  );
+  return (
+    <div className="mb-3 space-y-1.5">
+      {unattached.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 bg-azure-100 border border-azure rounded-lg px-3 py-2 text-[12px] text-content-body">
+          <Icon name="spec" size={14} />
+          <span>במאגר יש {unattached.length} מפרטים טכניים שתואמים להצעה ולא צורפו: <span dir="ltr">{unattached.map((r) => r.title).join(' · ')}</span></span>
+          <button
+            disabled={busy}
+            onClick={async () => { setBusy(true); await p.autoAttachSpecs(q.id, items); setBusy(false); }}
+            className="mr-auto text-[12px] bg-primary text-white px-3 py-1 rounded-lg hover:bg-primary-700 disabled:opacity-50"
+          >{busy ? 'מצרף…' : 'צרף מהמאגר'}</button>
+          {dismissBtn}
+        </div>
+      )}
+      {missing.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 bg-warning-soft border border-warning rounded-lg px-3 py-2 text-[12px] text-content-body">
+          <Icon name="warning" size={14} />
+          <span>אין במאגר מפרט טכני ל: <span dir="ltr">{missing.map((m) => m.label).join(' · ')}</span></span>
+          <a href="/settings/spec-library" target="_blank" rel="noopener noreferrer" className="mr-auto text-azure hover:underline">למאגר המפרטים ↗</a>
+          {!unattached.length && dismissBtn}
+        </div>
+      )}
     </div>
   );
 }
@@ -878,7 +957,7 @@ function QuickContactModal({ open, customerName, onClose, onSave }: {
   );
 }
 
-function QuotesTab({ p }: { p: ReturnType<typeof usePricing> }) {
+function QuotesTab({ p, onDocsChanged }: { p: ReturnType<typeof usePricing>; onDocsChanged?: () => void }) {
   const [showCustomerForm, setShowCustomerForm] = useState(false);
   const [showNewContact, setShowNewContact] = useState(false);
   const newQuoteCustomerName = p.customers.find((c: any) => c.id === p.newQuote.customer_id)?.name || '';
@@ -1036,7 +1115,7 @@ function QuotesTab({ p }: { p: ReturnType<typeof usePricing> }) {
       ) : (
         <div className="space-y-3">
           {p.quotes.map((q) => (
-            <QuoteCard key={q.id} q={q} p={p} />
+            <QuoteCard key={q.id} q={q} p={p} onDocsChanged={onDocsChanged} />
           ))}
         </div>
       )}
@@ -1099,7 +1178,7 @@ function HeaderStatusMenu({ q, p, st, onReject }: { q: any; p: ReturnType<typeof
   );
 }
 
-function QuoteCard({ q, p }: { q: any; p: ReturnType<typeof usePricing> }) {
+function QuoteCard({ q, p, onDocsChanged }: { q: any; p: ReturnType<typeof usePricing>; onDocsChanged?: () => void }) {
   const [showNewContact, setShowNewContact] = useState(false);
   const st = QUOTE_STATUS_MAP[q.status] || QUOTE_STATUS_MAP.draft;
   const tier = QUOTE_TIER_MAP[q.tier] || QUOTE_TIER_MAP.contractor_pre_tender;
@@ -1297,9 +1376,13 @@ function QuoteCard({ q, p }: { q: any; p: ReturnType<typeof usePricing> }) {
             </div>
           </div>
 
-          {!isEditing && p.projectDrawings.length > 0 && (
+          {!isEditing && (p.projectDrawings.length > 0 || q.status === 'draft') && (
             <div className="mb-3 bg-neutral-50 border border-line-subtle rounded-lg px-3 py-2">
-              <p className="text-[12px] font-semibold text-content-body mb-1.5"><Icon name="drawings" size={14} /> שרטוטים ומפרטים לצירוף להצעה זו</p>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <p className="text-[12px] font-semibold text-content-body"><Icon name="drawings" size={14} /> שרטוטים ומפרטים לצירוף להצעה זו</p>
+                {q.status === 'draft' && <OwnSpecUpload quoteId={q.id} p={p} onUploaded={onDocsChanged} />}
+              </div>
+              {p.projectDrawings.length === 0 && <p className="text-[11px] text-content-muted">אין עדיין שרטוטים או מפרטים בפרויקט.</p>}
               <div className="flex flex-wrap gap-x-4 gap-y-1.5">
                 {p.projectDrawings.map((d: any) => {
                   const on = (p.quoteDrawings[q.id] || []).includes(d.id);
@@ -1317,6 +1400,8 @@ function QuoteCard({ q, p }: { q: any; p: ReturnType<typeof usePricing> }) {
               </div>
             </div>
           )}
+
+          {!isEditing && q.status === 'draft' && items.length > 0 && <SpecLibraryHint q={q} items={items} p={p} />}
 
           {!isEditing && items.length > 0 && <QuoteSummaryPanel q={q} items={items} p={p} />}
           {!isEditing && q.status !== 'draft' && <QuoteViewsPanel quoteId={q.id} />}
