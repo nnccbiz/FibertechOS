@@ -79,6 +79,7 @@ export default function ProjectsListPage() {
   const [filter, setFilter] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState('');
   const [monthPickerOpen, setMonthPickerOpen] = useState<string | null>(null);
+  const [monthPickerPos, setMonthPickerPos] = useState<{ top: number; left: number; up: boolean }>({ top: 0, left: 0, up: false });
   const currentYear = new Date().getFullYear();
   // Delivery-year filter (budget view): year strings, plus 'none' = no delivery months set.
   const [yearFilter, setYearFilter] = useState<Set<string>>(new Set());
@@ -159,35 +160,32 @@ export default function ProjectsListPage() {
     fetchData();
   }, []);
 
+  // The month picker and the project-total picker are fixed-positioned popovers
+  // (they must escape the table's scroll box). They close on an outside click,
+  // Escape, or anything that would leave them floating in the wrong place.
+  // The App Router hydrates `document` itself, so React's stopPropagation does
+  // NOT stop this native document listener — a click inside a picker (year tab,
+  // month, checkbox) or on a cell that opens one is told apart by `data-picker`.
+  const pickerOpen = !!monthPickerOpen || !!totalPicker;
   useEffect(() => {
-    if (!monthPickerOpen) return;
-    function handleClick() { setMonthPickerOpen(null); }
-    document.addEventListener('click', handleClick);
-    return () => document.removeEventListener('click', handleClick);
-  }, [monthPickerOpen]);
-
-  // The total picker is fixed-positioned (it must escape the table's scroll box),
-  // so it closes on anything that would leave it floating in the wrong place.
-  useEffect(() => {
-    if (!totalPicker) return;
-    function close() { setTotalPicker(null); }
+    if (!pickerOpen) return;
+    function close() { setMonthPickerOpen(null); setTotalPicker(null); }
+    const inPicker = (e: Event) => e.target instanceof Element && !!e.target.closest('[data-picker]');
+    function onClick(e: MouseEvent) { if (!inPicker(e)) close(); }
     function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close(); }
-    function onScroll(e: Event) {
-      // Scrolling inside the picker's own list must not close it.
-      if (e.target instanceof Element && e.target.closest('[data-total-picker]')) return;
-      close();
-    }
-    document.addEventListener('click', close);
+    // Scrolling the picker's own list must not close it.
+    function onScroll(e: Event) { if (!inPicker(e)) close(); }
+    document.addEventListener('click', onClick);
     document.addEventListener('keydown', onKey);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', close);
     return () => {
-      document.removeEventListener('click', close);
+      document.removeEventListener('click', onClick);
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', close);
     };
-  }, [totalPicker]);
+  }, [pickerOpen]);
 
   function toggleSort(field: string) {
     if (sortField === field) {
@@ -357,9 +355,19 @@ export default function ProjectsListPage() {
       .sort((a, b) => a.year - b.year || a.month - b.month);
   }
 
-  function openMonthPicker(projectId: string) {
+  /** Where a fixed popover of the given size goes for the element that opened it (flips up near the bottom). */
+  function popoverPos(el: HTMLElement, width: number, height: number) {
+    const r = el.getBoundingClientRect();
+    const below = window.innerHeight - r.bottom;
+    const up = below < height + 8 && r.top > below;
+    const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8);
+    return { top: up ? r.top - 4 : r.bottom + 4, left, up };
+  }
+
+  function openMonthPicker(projectId: string, el: HTMLElement) {
     if (monthPickerOpen === projectId) { setMonthPickerOpen(null); return; }
     setTotalPicker(null);
+    setMonthPickerPos(popoverPos(el, 230, 220));
     const ys = yearsOf(projectId);
     // Open on the picked year, else the project's first current/future year, else this year.
     setPickerYear(selectedYears.length === 1 ? selectedYears[0] : (ys.find((y) => y >= currentYear) ?? currentYear));
@@ -414,12 +422,8 @@ export default function ProjectsListPage() {
 
   function openTotalPicker(projectId: string, el: HTMLElement) {
     if (totalPicker?.id === projectId) { setTotalPicker(null); return; }
-    const r = el.getBoundingClientRect();
-    const width = 340;
-    const up = window.innerHeight - r.bottom < 340 && r.top > window.innerHeight - r.bottom;
-    const left = Math.min(Math.max(8, r.right - width), window.innerWidth - width - 8);
     setMonthPickerOpen(null);
-    setTotalPicker({ id: projectId, top: up ? r.top - 4 : r.bottom + 4, left, up });
+    setTotalPicker({ id: projectId, ...popoverPos(el, 340, 360) });
   }
 
   async function refreshProjectTotal(projectId: string) {
@@ -637,7 +641,6 @@ export default function ProjectsListPage() {
                       const projectYears = yearsOf(project.id);
                       // The year column says which year — spell it on the month chips only when they span several.
                       const multiYear = new Set(shownMonths.map((e) => e.year)).size > 1;
-                      const pickerYears = Array.from(new Set([currentYear, currentYear + 1, currentYear + 2, currentYear + 3, ...projectYears])).sort((a, b) => a - b);
 
                       return (
                         <tr
@@ -674,7 +677,7 @@ export default function ProjectsListPage() {
                               </span>
                             )}
                           </td>
-                          <td className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                          <td data-picker className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                             <button
                               onClick={(e) => openTotalPicker(project.id, e.currentTarget)}
                               title={markedCount(project.id) > 0 ? 'סך הפרויקט נקבע לפי הצעות מחיר מסומנות — לחץ לשינוי' : 'לחץ להקלדת סכום או לבחירת הצעות מחיר'}
@@ -715,8 +718,8 @@ export default function ProjectsListPage() {
                               </span>
                             )}
                           </td>
-                          <td className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                            <button onClick={() => openMonthPicker(project.id)} className="w-full text-right" title="שנת האספקה נקבעת לפי חודשי האספקה — לחץ לבחירה">
+                          <td data-picker className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                            <button onClick={(e) => openMonthPicker(project.id, e.currentTarget)} className="w-full text-right" title="שנת האספקה נקבעת לפי חודשי האספקה — לחץ לבחירה">
                               {projectYears.length > 0 ? (
                                 <span className="flex gap-1">
                                   {projectYears.map((y) => (
@@ -732,9 +735,9 @@ export default function ProjectsListPage() {
                               )}
                             </button>
                           </td>
-                          <td className="py-2 px-2 relative" onClick={(e) => e.stopPropagation()}>
+                          <td data-picker className="py-2 px-2" onClick={(e) => e.stopPropagation()}>
                             <button
-                              onClick={() => openMonthPicker(project.id)}
+                              onClick={(e) => openMonthPicker(project.id, e.currentTarget)}
                               className="w-full text-right"
                             >
                               {shownMonths.length > 0 ? (
@@ -749,39 +752,6 @@ export default function ProjectsListPage() {
                                 <span className="text-[12px] text-neutral-400 hover:text-primary">+ בחר חודשים</span>
                               )}
                             </button>
-                            {monthPickerOpen === project.id && (
-                              <div className="absolute top-full left-0 z-40 bg-white border border-line-subtle rounded-xl shadow-lg p-3 mt-1 w-[230px] space-y-2">
-                                {/* Year tabs — a dot marks a year that already holds delivery months. */}
-                                <div className="flex flex-wrap gap-1 justify-center">
-                                  {pickerYears.map((y) => (
-                                    <button
-                                      key={y}
-                                      onClick={() => setPickerYear(y)}
-                                      className={`text-[12px] px-2 py-1 rounded-lg font-bold transition-colors ${
-                                        pickerYear === y ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body hover:bg-neutral-200'
-                                      }`}
-                                    >
-                                      {y}{projectYears.includes(y) ? ' •' : ''}
-                                    </button>
-                                  ))}
-                                </div>
-                                <div className="grid grid-cols-3 gap-1">
-                                  {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                                    <button
-                                      key={m}
-                                      onClick={() => toggleMonth(project.id, pickerYear, m)}
-                                      className={`text-[12px] px-2 py-1.5 rounded-lg transition-colors ${
-                                        hasEntry(project.id, pickerYear, m)
-                                          ? 'bg-primary text-white'
-                                          : 'bg-neutral-50 text-content-body hover:bg-neutral-100'
-                                      }`}
-                                    >
-                                      {MONTH_NAMES[m]}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
                           </td>
                         </tr>
                       );
@@ -936,6 +906,55 @@ export default function ProjectsListPage() {
         </div>
       </div>
 
+      {/* Delivery-month picker — year tabs (a dot marks a year that already holds months) + that year's months. */}
+      {monthPickerOpen && (() => {
+        const project = projects.find((p) => p.id === monthPickerOpen);
+        if (!project) return null;
+        const projectYears = yearsOf(project.id);
+        const pickerYears = Array.from(new Set([currentYear, currentYear + 1, currentYear + 2, currentYear + 3, ...projectYears])).sort((a, b) => a - b);
+        return (
+          <div
+            data-picker
+            onClick={(e) => e.stopPropagation()}
+            style={{ position: 'fixed', left: monthPickerPos.left, width: 230, ...(monthPickerPos.up ? { bottom: window.innerHeight - monthPickerPos.top } : { top: monthPickerPos.top }) }}
+            className="z-50 bg-white border border-line-subtle rounded-xl shadow-lg p-3 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[12px] font-bold text-content-strong truncate">חודשי אספקה — {project.name}</p>
+              <button onClick={() => setMonthPickerOpen(null)} className="text-neutral-400 hover:text-content-body text-sm leading-none" aria-label="סגור">✕</button>
+            </div>
+            <div className="flex flex-wrap gap-1 justify-center">
+              {pickerYears.map((y) => (
+                <button
+                  key={y}
+                  onClick={() => setPickerYear(y)}
+                  className={`text-[12px] px-2 py-1 rounded-lg font-bold transition-colors ${
+                    pickerYear === y ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body hover:bg-neutral-200'
+                  }`}
+                >
+                  {y}{projectYears.includes(y) ? ' •' : ''}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                <button
+                  key={m}
+                  onClick={() => toggleMonth(project.id, pickerYear, m)}
+                  className={`text-[12px] px-2 py-1.5 rounded-lg transition-colors ${
+                    hasEntry(project.id, pickerYear, m)
+                      ? 'bg-primary text-white'
+                      : 'bg-neutral-50 text-content-body hover:bg-neutral-100'
+                  }`}
+                >
+                  {MONTH_NAMES[m]}
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Project-total picker — typed number, or the quotes that make up סך הפרויקט. */}
       {totalPicker && (() => {
         const project = projects.find((p) => p.id === totalPicker.id);
@@ -944,7 +963,7 @@ export default function ProjectsListPage() {
         const marked = list.filter((q) => q.in_project_total);
         return (
           <div
-            data-total-picker
+            data-picker
             onClick={(e) => e.stopPropagation()}
             style={{ position: 'fixed', left: totalPicker.left, width: 340, ...(totalPicker.up ? { bottom: window.innerHeight - totalPicker.top } : { top: totalPicker.top }) }}
             className="z-50 bg-white border border-line-subtle rounded-xl shadow-lg p-3 space-y-3"
