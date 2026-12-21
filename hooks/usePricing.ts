@@ -123,6 +123,7 @@ export interface UsePricingReturn {
   deleteQuote: (quoteId: string) => Promise<void>;
   updateGlobalDiscount: (quoteId: string, pct: number) => Promise<void>;
   updateDiscountAmount: (quoteId: string, amount: number) => Promise<void>;
+  setQuoteInProjectTotal: (quoteId: string, on: boolean) => Promise<void>;
   setQuoteCurrency: (quoteId: string, currency: string) => Promise<void>;
   refreshQuoteFxRate: (quoteId: string) => Promise<void>;
   refreshDisclaimer: (quoteId: string) => Promise<void>;
@@ -1554,9 +1555,18 @@ export function usePricing(projectId: string): UsePricingReturn {
           }
         }
       }
-      const signedQuotes = quotes.map((x) => x.id === quoteId ? { ...x, status: 'signed' } : x).filter((x) => x.status === 'signed');
-      const totalValue = signedQuotes.reduce((s, x) => s + (x.total_amount || 0), 0);
-      await supabase.from('projects').update({ order_value: totalValue, last_updated_at: new Date().toISOString() }).eq('id', projectId);
+      // The project total follows the signed quotes: flag every signed quote as
+      // counting toward it and unflag the rest (a deal closed on these). The DB
+      // trigger turns the flags into projects.order_value; the user can re-pick
+      // by hand afterwards.
+      const signedIds = quotes.filter((x) => x.id === quoteId || x.status === 'signed').map((x) => x.id);
+      const dropIds = quotes.filter((x) => x.in_project_total && !signedIds.includes(x.id)).map((x) => x.id);
+      const { error: markErr } = await supabase.from('quotes').update({ in_project_total: true }).in('id', signedIds);
+      if (markErr) console.error('[sign] project-total flag failed:', markErr.message);
+      else {
+        if (dropIds.length > 0) await supabase.from('quotes').update({ in_project_total: false }).in('id', dropIds);
+        setQuotes((prev) => prev.map((x) => ({ ...x, in_project_total: signedIds.includes(x.id) })));
+      }
 
       // Hand off to the import module (server-side — the signer usually lacks
       // import.edit, so RLS would block a direct insert). The route decides
@@ -1587,6 +1597,14 @@ export function usePricing(projectId: string): UsePricingReturn {
   async function updateGlobalDiscount(quoteId: string, pct: number) {
     await supabase.from('quotes').update({ global_discount_pct: pct, updated_at: new Date().toISOString() }).eq('id', quoteId);
     setQuotes((prev) => prev.map((q) => q.id === quoteId ? { ...q, global_discount_pct: pct } : q));
+  }
+
+  // Flag/unflag a quote as counting toward the project total (סך הפרויקט). The
+  // DB trigger recomputes projects.order_value from the flagged quotes.
+  async function setQuoteInProjectTotal(quoteId: string, on: boolean) {
+    const { error } = await supabase.from('quotes').update({ in_project_total: on }).eq('id', quoteId);
+    if (error) { alert(`השמירה נכשלה: ${error.message}`); return; }
+    setQuotes((prev) => prev.map((q) => q.id === quoteId ? { ...q, in_project_total: on } : q));
   }
 
   // Fixed-amount discount — denominated in the quote's own currency, applied
@@ -1765,7 +1783,7 @@ export function usePricing(projectId: string): UsePricingReturn {
     contractTemplates, setQuoteContractTemplate, setQuoteContractOverrides, toggleFieldWorksTerms, fetchTemplateContent, refreshContractTemplates, refreshProjectDrawings,
     projectDrawings, pipeSpecs, resolvePnSn, quoteDrawings, toggleQuoteDrawing, specLibrary, autoAttachSpecs, uploadQuoteSpec,
     createQuote, duplicateQuote, startEditQuote, updateItem, bulkSetProfit, saveQuoteItems, setQuoteContact, setQuoteNotes, setQuoteCustomer, setQuoteCostInput,
-    cancelEditQuote, updateQuoteStatus, deleteQuote, updateGlobalDiscount, updateDiscountAmount, setQuoteCurrency, refreshQuoteFxRate, refreshDisclaimer, updateDisclaimerText, updateDeliveryTime, updatePaymentTerms, setQuoteField, updateOrderStatus,
+    cancelEditQuote, updateQuoteStatus, deleteQuote, updateGlobalDiscount, updateDiscountAmount, setQuoteInProjectTotal, setQuoteCurrency, refreshQuoteFxRate, refreshDisclaimer, updateDisclaimerText, updateDeliveryTime, updatePaymentTerms, setQuoteField, updateOrderStatus,
     addEditingItem, removeEditingItem, duplicateEditingItem, reorderEditingItems, addCostItem, removeCostItem, duplicateCostItem, reorderCostItems,
     toggleArchiveCostInput, uploadAttachment, deleteAttachment, uploadCostInputAttachment, deleteCostInput,
   };
