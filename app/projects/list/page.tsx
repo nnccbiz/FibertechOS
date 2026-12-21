@@ -52,6 +52,10 @@ export default function ProjectsListPage() {
   const [filter, setFilter] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState('');
   const [monthPickerOpen, setMonthPickerOpen] = useState<string | null>(null);
+  const currentYear = new Date().getFullYear();
+  // Delivery-year filter (budget view): year strings, plus 'none' = no delivery months set.
+  const [yearFilter, setYearFilter] = useState<Set<string>>(new Set());
+  const [pickerYear, setPickerYear] = useState<number>(currentYear);
   const [editingCell, setEditingCell] = useState<{ id: string; field: string } | null>(null);
   const [editValue, setEditValue] = useState('');
   const [sortField, setSortField] = useState<string>('last_updated_at');
@@ -74,6 +78,15 @@ export default function ProjectsListPage() {
 
   function toggleFilter(value: string) {
     setFilter((prev) => {
+      const next = new Set(prev);
+      if (next.has(value)) next.delete(value);
+      else next.add(value);
+      return next;
+    });
+  }
+
+  function toggleYearFilter(value: string) {
+    setYearFilter((prev) => {
       const next = new Set(prev);
       if (next.has(value)) next.delete(value);
       else next.add(value);
@@ -124,11 +137,17 @@ export default function ProjectsListPage() {
       setSortAsc(!sortAsc);
     } else {
       setSortField(field);
-      setSortAsc(field === 'name' || field === 'developer_name' || field === 'planning_office' || field === 'winning_contractor');
+      setSortAsc(field === 'name' || field === 'developer_name' || field === 'planning_office' || field === 'winning_contractor' || field === 'delivery_year');
     }
   }
 
   function compareProjects(a: Project, b: Project, field: string, asc: boolean) {
+    if (field === 'delivery_year') {
+      // First delivery year; projects with no delivery months always sink to the bottom.
+      const ay = yearsOf(a.id)[0], by = yearsOf(b.id)[0];
+      if (ay == null || by == null) return ay === by ? 0 : ay == null ? 1 : -1;
+      return asc ? ay - by : by - ay;
+    }
     if (field === 'winning_contractor') {
       // Empty contractors always sink to the bottom, whatever the direction.
       const av = contractorOf(a.id), bv = contractorOf(b.id);
@@ -206,6 +225,10 @@ export default function ProjectsListPage() {
   const filtered = activeProjects
     .filter((p) => {
       if (filter.size > 0 && !filter.has(p.realization_status)) return false;
+      if (yearFilter.size > 0) {
+        const ys = yearsOf(p.id);
+        if (!((yearFilter.has('none') && ys.length === 0) || ys.some((y) => yearFilter.has(String(y))))) return false;
+      }
       if (probFilter.size > 0) {
         const prob = p.probability_percent || 0;
         const is100 = prob === 100;
@@ -235,28 +258,54 @@ export default function ProjectsListPage() {
     }
   }
 
-  const currentYear = new Date().getFullYear();
-
+  /** Delivery entries are stored as "YYYY-M" (comma-separated) in project_details.delivery_months_list. */
   function getAllDeliveryEntries(projectId: string): string[] {
     const det = projectDetails.find((d) => d.project_id === projectId);
     if (!det?.delivery_months_list) return [];
     return det.delivery_months_list.split(',').filter(Boolean);
   }
 
+  /** Distinct delivery years of a project, ascending — derived from its delivery months. */
+  function yearsOf(projectId: string): number[] {
+    const ys = new Set(getAllDeliveryEntries(projectId).map((e) => parseInt(e.split('-')[0])).filter((y) => !isNaN(y)));
+    return Array.from(ys).sort((a, b) => a - b);
+  }
+
+  // Years picked in the filter; the totals and the months column follow them.
+  const selectedYears = Array.from(yearFilter).filter((v) => v !== 'none').map(Number).sort((a, b) => a - b);
+  // The year(s) the weighted total is computed for: the picked years, else the current year.
+  const totalYears = selectedYears.length > 0 ? selectedYears : [currentYear];
+  // Filter chips: this year + the next three, plus any other year that already holds deliveries.
+  const yearOptions = Array.from(new Set([
+    currentYear, currentYear + 1, currentYear + 2, currentYear + 3,
+    ...activeProjects.flatMap((p) => yearsOf(p.id)),
+  ])).sort((a, b) => a - b);
+
   const totalValue = filtered.reduce((sum, p) => {
     const allEntries = getAllDeliveryEntries(p.id);
     const totalMonths = allEntries.length;
-    const monthsThisYear = allEntries.filter((e) => e.startsWith(`${currentYear}-`)).length;
-    if (totalMonths === 0 || monthsThisYear === 0) return sum;
+    const monthsInYears = allEntries.filter((e) => totalYears.includes(parseInt(e.split('-')[0]))).length;
+    if (totalMonths === 0 || monthsInYears === 0) return sum;
     const perMonth = (p.order_value || 0) / totalMonths;
     const prob = (p.probability_percent || 0) / 100;
-    return sum + perMonth * monthsThisYear * prob;
+    return sum + perMonth * monthsInYears * prob;
   }, 0);
+  const totalLabel = `סה"כ צפי ${totalYears.join(', ')}`;
 
-  function getDeliveryMonthsForYear(projectId: string, year: number): number[] {
+  /** Months to show in the row: the picked years' months, or all of the project's months when no year is picked. */
+  function shownDeliveryMonths(projectId: string): { year: number; month: number }[] {
     return getAllDeliveryEntries(projectId)
-      .filter((e) => e.startsWith(`${year}-`))
-      .map((e) => parseInt(e.split('-')[1]));
+      .map((e) => ({ year: parseInt(e.split('-')[0]), month: parseInt(e.split('-')[1]) }))
+      .filter((e) => !isNaN(e.year) && !isNaN(e.month) && (selectedYears.length === 0 || selectedYears.includes(e.year)))
+      .sort((a, b) => a.year - b.year || a.month - b.month);
+  }
+
+  function openMonthPicker(projectId: string) {
+    if (monthPickerOpen === projectId) { setMonthPickerOpen(null); return; }
+    const ys = yearsOf(projectId);
+    // Open on the picked year, else the project's first current/future year, else this year.
+    setPickerYear(selectedYears.length === 1 ? selectedYears[0] : (ys.find((y) => y >= currentYear) ?? currentYear));
+    setMonthPickerOpen(projectId);
   }
 
   function hasEntry(projectId: string, year: number, month: number): boolean {
@@ -269,7 +318,11 @@ export default function ProjectsListPage() {
     const key = `${year}-${month}`;
     const next = entries.includes(key)
       ? entries.filter((e) => e !== key)
-      : [...entries, key].sort();
+      : [...entries, key].sort((x, y) => {
+          // Chronological, not alphabetical ("2026-10" must come after "2026-2").
+          const [xy, xm] = x.split('-').map(Number), [yy, ym] = y.split('-').map(Number);
+          return xy - yy || xm - ym;
+        });
     const value = next.join(',') || null;
 
     setProjectDetails((prev) => {
@@ -323,7 +376,7 @@ export default function ProjectsListPage() {
           <div className="flex items-center justify-between">
             <div>
               <h1 className="text-2xl font-bold text-content-strong"><Icon name="projects" size={24} /> פרויקטים</h1>
-              <p className="text-[13px] text-neutral-400">{filtered.length} פרויקטים | סה"כ {formatILS(totalValue)}</p>
+              <p className="text-[13px] text-neutral-400">{filtered.length} פרויקטים | {totalLabel}: {formatILS(totalValue)}</p>
             </div>
             <div className="flex items-center gap-3">
               <button
@@ -357,9 +410,9 @@ export default function ProjectsListPage() {
             />
             <div className="flex gap-1 flex-wrap">
               <button
-                onClick={() => { setFilter(new Set()); setProbFilter(new Set()); }}
+                onClick={() => { setFilter(new Set()); setProbFilter(new Set()); setYearFilter(new Set()); }}
                 className={`text-[13px] px-3 py-1.5 rounded-lg transition-colors ${
-                  filter.size === 0 && probFilter.size === 0 ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body hover:bg-neutral-200'
+                  filter.size === 0 && probFilter.size === 0 && yearFilter.size === 0 ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body hover:bg-neutral-200'
                 }`}
               >
                 הכל
@@ -393,6 +446,29 @@ export default function ProjectsListPage() {
                 0-99%
               </button>
             </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="text-[13px] text-content-muted ml-1">שנת אספקה:</span>
+              {yearOptions.map((y) => (
+                <button
+                  key={y}
+                  onClick={() => toggleYearFilter(String(y))}
+                  className={`text-[13px] px-3 py-1.5 rounded-lg transition-colors ${
+                    yearFilter.has(String(y)) ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body hover:bg-neutral-200'
+                  }`}
+                >
+                  {y}
+                </button>
+              ))}
+              <button
+                onClick={() => toggleYearFilter('none')}
+                title="פרויקטים שעדיין לא נקבעו להם חודשי אספקה"
+                className={`text-[13px] px-3 py-1.5 rounded-lg transition-colors ${
+                  yearFilter.has('none') ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body hover:bg-neutral-200'
+                }`}
+              >
+                ללא שנה
+              </button>
+            </div>
           </div>
 
           {/* Table */}
@@ -421,6 +497,7 @@ export default function ProjectsListPage() {
                         { key: 'order_value', label: 'סך הפרויקט', align: 'right' },
                         { key: 'order_execution_date', label: 'מועד הזמנה', align: 'center' },
                         { key: 'realization_status', label: 'סטטוס', align: 'center' },
+                        { key: 'delivery_year', label: 'שנת אספקה', align: 'right' },
                         { key: '', label: 'חודשי אספקה', align: 'right' },
                       ].map((col) => (
                         <th
@@ -435,7 +512,11 @@ export default function ProjectsListPage() {
                   </thead>
                   <tbody>
                     {filtered.map((project, idx) => {
-                      const currentYearMonths = getDeliveryMonthsForYear(project.id, currentYear);
+                      const shownMonths = shownDeliveryMonths(project.id);
+                      const projectYears = yearsOf(project.id);
+                      // The year column says which year — spell it on the month chips only when they span several.
+                      const multiYear = new Set(shownMonths.map((e) => e.year)).size > 1;
+                      const pickerYears = Array.from(new Set([currentYear, currentYear + 1, currentYear + 2, currentYear + 3, ...projectYears])).sort((a, b) => a - b);
 
                       return (
                         <tr
@@ -512,16 +593,33 @@ export default function ProjectsListPage() {
                               </span>
                             )}
                           </td>
+                          <td className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                            <button onClick={() => openMonthPicker(project.id)} className="w-full text-right" title="שנת האספקה נקבעת לפי חודשי האספקה — לחץ לבחירה">
+                              {projectYears.length > 0 ? (
+                                <span className="flex gap-1">
+                                  {projectYears.map((y) => (
+                                    <span key={y} className={`text-[11px] px-1.5 py-0.5 rounded-full font-medium ${
+                                      yearFilter.has(String(y)) ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body'
+                                    }`}>
+                                      {y}
+                                    </span>
+                                  ))}
+                                </span>
+                              ) : (
+                                <span className="text-[12px] text-neutral-400 hover:text-primary">+ בחר</span>
+                              )}
+                            </button>
+                          </td>
                           <td className="py-2 px-2 relative" onClick={(e) => e.stopPropagation()}>
                             <button
-                              onClick={() => setMonthPickerOpen(monthPickerOpen === project.id ? null : project.id)}
+                              onClick={() => openMonthPicker(project.id)}
                               className="w-full text-right"
                             >
-                              {currentYearMonths.length > 0 ? (
+                              {shownMonths.length > 0 ? (
                                 <div className="flex flex-wrap gap-1 flex-row-reverse justify-end">
-                                  {currentYearMonths.map((m) => (
-                                    <span key={m} className="text-[11px] bg-primary-50 text-primary px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
-                                      {MONTH_NAMES[m]}
+                                  {shownMonths.map((e) => (
+                                    <span key={`${e.year}-${e.month}`} className="text-[11px] bg-primary-50 text-primary px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
+                                      {MONTH_NAMES[e.month]}{multiYear ? ` ${String(e.year).slice(2)}` : ''}
                                     </span>
                                   ))}
                                 </div>
@@ -530,27 +628,36 @@ export default function ProjectsListPage() {
                               )}
                             </button>
                             {monthPickerOpen === project.id && (
-                              <div className="absolute top-full left-0 z-40 bg-white border border-line-subtle rounded-xl shadow-lg p-3 mt-1 w-[220px] space-y-3">
-                                {[currentYear, currentYear + 1].map((year) => (
-                                  <div key={year}>
-                                    <p className="text-[12px] font-bold text-content-muted mb-1.5 text-center">{year}</p>
-                                    <div className="grid grid-cols-3 gap-1">
-                                      {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                                        <button
-                                          key={m}
-                                          onClick={() => toggleMonth(project.id, year, m)}
-                                          className={`text-[12px] px-2 py-1.5 rounded-lg transition-colors ${
-                                            hasEntry(project.id, year, m)
-                                              ? 'bg-primary text-white'
-                                              : 'bg-neutral-50 text-content-body hover:bg-neutral-100'
-                                          }`}
-                                        >
-                                          {MONTH_NAMES[m]}
-                                        </button>
-                                      ))}
-                                    </div>
-                                  </div>
-                                ))}
+                              <div className="absolute top-full left-0 z-40 bg-white border border-line-subtle rounded-xl shadow-lg p-3 mt-1 w-[230px] space-y-2">
+                                {/* Year tabs — a dot marks a year that already holds delivery months. */}
+                                <div className="flex flex-wrap gap-1 justify-center">
+                                  {pickerYears.map((y) => (
+                                    <button
+                                      key={y}
+                                      onClick={() => setPickerYear(y)}
+                                      className={`text-[12px] px-2 py-1 rounded-lg font-bold transition-colors ${
+                                        pickerYear === y ? 'bg-primary text-white' : 'bg-neutral-100 text-content-body hover:bg-neutral-200'
+                                      }`}
+                                    >
+                                      {y}{projectYears.includes(y) ? ' •' : ''}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="grid grid-cols-3 gap-1">
+                                  {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                                    <button
+                                      key={m}
+                                      onClick={() => toggleMonth(project.id, pickerYear, m)}
+                                      className={`text-[12px] px-2 py-1.5 rounded-lg transition-colors ${
+                                        hasEntry(project.id, pickerYear, m)
+                                          ? 'bg-primary text-white'
+                                          : 'bg-neutral-50 text-content-body hover:bg-neutral-100'
+                                      }`}
+                                    >
+                                      {MONTH_NAMES[m]}
+                                    </button>
+                                  ))}
+                                </div>
                               </div>
                             )}
                           </td>
@@ -560,10 +667,10 @@ export default function ProjectsListPage() {
                   </tbody>
                   <tfoot>
                     <tr className="bg-neutral-50 border-t-2 border-line-subtle">
-                      <td colSpan={11} className="py-2.5 px-2 text-sm font-bold text-content-body sticky right-0 bg-neutral-50 z-10">
-                        סה"כ: {formatILS(totalValue)}
+                      <td colSpan={12} className="py-2.5 px-2 text-sm font-bold text-content-body sticky right-0 bg-neutral-50 z-10">
+                        {totalLabel}: {formatILS(totalValue)}
                       </td>
-                      <td></td>
+                      <td colSpan={2}></td>
                     </tr>
                   </tfoot>
                 </table>

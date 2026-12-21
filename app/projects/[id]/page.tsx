@@ -33,6 +33,17 @@ function formatCurrency(v: number) {
 
 // The single "מסמכים" card is tabbed by document type. Pricing files stay in
 // the pricing section; order confirmations live in the orders tab there.
+/**
+ * Years offered for delivery months ("YYYY-M" list): every year that already holds a month,
+ * plus — in the editor — this year and the next three, so future budget years can be planned.
+ */
+function deliveryYearsFor(list: string | null | undefined, forEdit: boolean): number[] {
+  const now = new Date().getFullYear();
+  const fromData = (list || '').split(',').filter(Boolean).map((e) => parseInt(e.split('-')[0])).filter((y) => !isNaN(y));
+  const base = forEdit ? [now, now + 1, now + 2, now + 3] : [now, now + 1];
+  return Array.from(new Set([...base, ...fromData])).sort((x, y) => x - y);
+}
+
 const DOC_TABS: { key: string; label: string; icon: IconName }[] = [
   { key: 'spec', label: 'מפרטים', icon: 'spec' },
   { key: 'drawing', label: 'שרטוטים', icon: 'drawings' },
@@ -1067,7 +1078,7 @@ Do NOT return JSON — return plain text only. Write a professional summary.`;
             <h3 className="text-sm font-bold text-content-muted mb-3">חודשי אספקה</h3>
             {editDates ? (
               <div className="space-y-4">
-                {[new Date().getFullYear(), new Date().getFullYear() + 1].map((year) => (
+                {deliveryYearsFor(detailForm.delivery_months_list, true).map((year) => (
                   <div key={year}>
                     <p className="text-[13px] font-bold text-neutral-400 mb-1.5">{year}</p>
                     <div className="flex flex-wrap gap-1.5">
@@ -1099,7 +1110,7 @@ Do NOT return JSON — return plain text only. Write a professional summary.`;
               </div>
             ) : (
               <div className="space-y-2">
-                {[new Date().getFullYear(), new Date().getFullYear() + 1].map((year) => {
+                {deliveryYearsFor(d.delivery_months_list, false).map((year) => {
                   const entries = (d.delivery_months_list || '').split(',').filter(Boolean);
                   const yearMonths = entries.filter((e: string) => e.startsWith(`${year}-`)).map((e: string) => parseInt(e.split('-')[1]));
                   if (yearMonths.length === 0) return null;
