@@ -216,7 +216,7 @@ export default function ProjectDetailPage() {
         supabase.from('pipe_specs').select('*').eq('project_id', id),
         supabase.from('project_updates').select('*').eq('project_id', id).order('created_at', { ascending: false }),
         supabase.from('attachments').select('*').eq('project_id', id).order('created_at', { ascending: false }),
-        supabase.from('quotes').select('id, quote_number, client_name').eq('project_id', id),
+        supabase.from('quotes').select('id, quote_number, client_name, in_project_total').eq('project_id', id),
         supabase.from('clients').select('id, name').order('name'),
       ]);
       setCustomersList(clientsRes.data || []);
@@ -557,13 +557,32 @@ Do NOT return JSON — return plain text only. Write a professional summary.`;
     }
   }
 
+  // The project total is computed by the DB from the quotes flagged for it —
+  // re-read it (and the flags) after the pricing section changes them.
+  async function refreshOrderValue() {
+    const id = params.id as string;
+    const [pRes, qRes] = await Promise.all([
+      supabase.from('projects').select('order_value, order_value_manual').eq('id', id).single(),
+      supabase.from('quotes').select('id, quote_number, client_name, in_project_total').eq('project_id', id),
+    ]);
+    if (pRes.data) {
+      const patch = { order_value: pRes.data.order_value, order_value_manual: pRes.data.order_value_manual };
+      setProject((prev: any) => prev ? { ...prev, ...patch } : prev);
+      // Only the effective value is patched into the form — a manual number being typed is left alone.
+      setForm((prev: any) => ({ ...prev, order_value: patch.order_value, ...(editInfo ? {} : { order_value_manual: patch.order_value_manual }) }));
+    }
+    if (qRes.data) setProjectQuotes(qRes.data);
+  }
+
   async function saveInfo() {
     setSaving(true);
     try {
       const id = params.id as string;
       const { error: projErr } = await supabase.from('projects').update({
         name: form.name,
-        order_value: form.order_value ? parseFloat(form.order_value) : null,
+        // The typed number. The effective order_value is derived by the DB
+        // (flagged quotes override it), so it is never written from here.
+        order_value_manual: form.order_value_manual ? parseFloat(form.order_value_manual) : null,
         developer_name: form.developer_name,
         planning_office: form.planning_office,
         description: form.description,
@@ -816,6 +835,8 @@ Do NOT return JSON — return plain text only. Write a professional summary.`;
   }
 
   const d = detailForm;
+  // Quotes flagged as the project total — when any exist they override the typed order value.
+  const markedQuoteCount = projectQuotes.filter((q: any) => q.in_project_total).length;
   const inputClass = 'w-full border border-line-subtle rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-100 focus:border-primary';
   const contactInput = 'border border-line-subtle rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-100 focus:border-primary';
   const ROLES = ['מזמין', 'מלווה מטעם מזמין', 'קבלן', 'רכש', 'מנהל פרויקט', 'מפקח', 'מתכנן', 'משרד מתכנן'];
@@ -894,7 +915,14 @@ Do NOT return JSON — return plain text only. Write a professional summary.`;
             <EditableField label="מיקום" value={d.location || ''} editing={editInfo} onChange={(v) => updateDetailForm('location', v)} />
             <EditableField label="מספר פרויקט" value={String(d.project_number || '')} editing={editInfo} type="number" onChange={(v) => updateDetailForm('project_number', v)} />
             <EditableField label="אחראי פרויקט" value={d.responsible_party || ''} editing={editInfo} onChange={(v) => updateDetailForm('responsible_party', v)} />
-            <EditableField label="ערך הזמנה" value={editInfo ? String(form.order_value || '') : (form.order_value ? formatCurrency(form.order_value) : '')} editing={editInfo} type="number" onChange={(v) => updateForm('order_value', v)} />
+            <EditableField label={editInfo ? 'ערך הזמנה (ידני)' : 'ערך הזמנה'} value={editInfo ? String(form.order_value_manual ?? '') : (form.order_value ? formatCurrency(form.order_value) : '')} editing={editInfo} type="number" onChange={(v) => updateForm('order_value_manual', v)} />
+            {markedQuoteCount > 0 && (
+              <p className="text-[12px] text-primary py-1 border-b border-line-subtle">
+                ערך ההזמנה נקבע לפי {markedQuoteCount === 1 ? 'הצעת מחיר מסומנת אחת' : `${markedQuoteCount} הצעות מחיר מסומנות`}
+                {project?.order_value != null ? ` — ${formatCurrency(project.order_value)}` : ''}.
+                {' '}הסכום הידני{project?.order_value_manual ? ` (${formatCurrency(project.order_value_manual)})` : ''} אינו בשימוש כל עוד יש הצעות מסומנות.
+              </p>
+            )}
             <EditableField label="סטטוס פרויקט" value={form.status || ''} editing={editInfo} onChange={(v) => updateForm('status', v)} />
             <EditableField label="סטטוס הסתברות" value={form.realization_status || ''} editing={editInfo} type="select" options={['הזמנה', 'גבוהה', 'בינוני', 'נמוך', 'הסתיים', 'בוטל']} onChange={(v) => updateForm('realization_status', v)} />
             <EditableField label="הסתברות %" value={String(form.probability_percent || '')} editing={editInfo} type="number" onChange={(v) => updateForm('probability_percent', v)} />
@@ -1339,7 +1367,7 @@ Do NOT return JSON — return plain text only. Write a professional summary.`;
 
         {/* Pricing & Quotes — extracted to PricingSection component */}
         <div id="pricing" style={{ scrollMarginTop: '80px' }}>
-          <PricingSection projectId={params.id as string} attachmentVersion={attachmentVersion} onDocsChanged={load} />
+          <PricingSection projectId={params.id as string} attachmentVersion={attachmentVersion} onDocsChanged={load} onProjectTotalChanged={refreshOrderValue} />
         </div>
 
         {/* Purchase orders — created in /procurement, tracked in /import */}

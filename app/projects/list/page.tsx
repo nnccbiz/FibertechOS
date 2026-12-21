@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import SearchableSelect from '@/components/ui/SearchableSelect';
 import { formatILS, MONTH_NAMES } from '@/lib/revenue';
+import { quoteNetILS, markedQuotesTotal } from '@/lib/project-total';
 import Icon from '@/components/ui/Icon';
 
 interface ProjectDetail {
@@ -23,12 +24,38 @@ interface Project {
   probability_percent: number;
   realization_status: string;
   order_value: number;
+  /** The typed number — used as the total only when no quote is flagged for it. */
+  order_value_manual?: number | null;
   delivery_months: number | null;
   order_execution_date: string | null;
   status: string;
   created_at: string;
   last_updated_at: string;
 }
+
+/** A project's quote, as far as the project-total picker needs it. */
+interface QuoteLite {
+  id: string;
+  project_id: string;
+  quote_number: string | null;
+  client_name: string | null;
+  status: string;
+  total_amount: number | null;
+  global_discount_pct: number | null;
+  discount_amount: number | null;
+  currency: string | null;
+  fx_rate: number | null;
+  in_project_total: boolean;
+  created_at: string;
+}
+
+const QUOTE_STATUS_CHIP: Record<string, { label: string; color: string }> = {
+  draft: { label: 'טיוטה', color: 'bg-neutral-100 text-content-body' },
+  sent: { label: 'נשלח', color: 'bg-azure-100 text-azure-600' },
+  signed: { label: 'נחתם', color: 'bg-success-soft text-success' },
+  rejected: { label: 'נדחה', color: 'bg-danger-soft text-danger' },
+  expired: { label: 'פג תוקף', color: 'bg-warning-soft text-warning' },
+};
 
 const STATUS_COLORS: Record<string, string> = {
   'הזמנה': 'bg-success-soft text-success',
@@ -56,6 +83,9 @@ export default function ProjectsListPage() {
   // Delivery-year filter (budget view): year strings, plus 'none' = no delivery months set.
   const [yearFilter, setYearFilter] = useState<Set<string>>(new Set());
   const [pickerYear, setPickerYear] = useState<number>(currentYear);
+  // Project-total picker: which quotes make up סך הפרויקט (they override the typed number).
+  const [quotes, setQuotes] = useState<QuoteLite[]>([]);
+  const [totalPicker, setTotalPicker] = useState<{ id: string; top: number; left: number; up: boolean } | null>(null);
   const [editingCell, setEditingCell] = useState<{ id: string; field: string } | null>(null);
   const [editValue, setEditValue] = useState('');
   const [sortField, setSortField] = useState<string>('last_updated_at');
@@ -107,13 +137,17 @@ export default function ProjectsListPage() {
     const supabase = createClient();
     try {
       setLoading(true);
-      const [projRes, detRes] = await Promise.all([
+      const [projRes, detRes, quoteRes] = await Promise.all([
         supabase.from('projects').select('*').order('serial_number', { ascending: true }),
         supabase.from('project_details').select('project_id, delivery_months_list, winning_contractor'),
+        supabase.from('quotes')
+          .select('id, project_id, quote_number, client_name, status, total_amount, global_discount_pct, discount_amount, currency, fx_rate, in_project_total, created_at')
+          .order('created_at', { ascending: false }),
       ]);
 
       if (projRes.data) setProjects(projRes.data);
       if (detRes.data) setProjectDetails(detRes.data);
+      if (quoteRes.data) setQuotes(quoteRes.data as QuoteLite[]);
     } catch (err) {
       console.error(err);
     } finally {
@@ -131,6 +165,29 @@ export default function ProjectsListPage() {
     document.addEventListener('click', handleClick);
     return () => document.removeEventListener('click', handleClick);
   }, [monthPickerOpen]);
+
+  // The total picker is fixed-positioned (it must escape the table's scroll box),
+  // so it closes on anything that would leave it floating in the wrong place.
+  useEffect(() => {
+    if (!totalPicker) return;
+    function close() { setTotalPicker(null); }
+    function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close(); }
+    function onScroll(e: Event) {
+      // Scrolling inside the picker's own list must not close it.
+      if (e.target instanceof Element && e.target.closest('[data-total-picker]')) return;
+      close();
+    }
+    document.addEventListener('click', close);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close);
+    return () => {
+      document.removeEventListener('click', close);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [totalPicker]);
 
   function toggleSort(field: string) {
     if (sortField === field) {
@@ -302,6 +359,7 @@ export default function ProjectsListPage() {
 
   function openMonthPicker(projectId: string) {
     if (monthPickerOpen === projectId) { setMonthPickerOpen(null); return; }
+    setTotalPicker(null);
     const ys = yearsOf(projectId);
     // Open on the picked year, else the project's first current/future year, else this year.
     setPickerYear(selectedYears.length === 1 ? selectedYears[0] : (ys.find((y) => y >= currentYear) ?? currentYear));
@@ -341,6 +399,71 @@ export default function ProjectsListPage() {
     }
   }
 
+  // ── Project total (סך הפרויקט) ─────────────────────────────────────────────
+  // projects.order_value is what every screen reads. The DB sets it to the sum of
+  // the quotes flagged in_project_total; with none flagged it falls back to the
+  // typed number (order_value_manual). Both edits below write their own column
+  // and then re-read the row, so the table always shows what the DB computed.
+  function quotesOf(projectId: string): QuoteLite[] {
+    return quotes.filter((q) => q.project_id === projectId);
+  }
+
+  function markedCount(projectId: string): number {
+    return quotes.filter((q) => q.project_id === projectId && q.in_project_total).length;
+  }
+
+  function openTotalPicker(projectId: string, el: HTMLElement) {
+    if (totalPicker?.id === projectId) { setTotalPicker(null); return; }
+    const r = el.getBoundingClientRect();
+    const width = 340;
+    const up = window.innerHeight - r.bottom < 340 && r.top > window.innerHeight - r.bottom;
+    const left = Math.min(Math.max(8, r.right - width), window.innerWidth - width - 8);
+    setMonthPickerOpen(null);
+    setTotalPicker({ id: projectId, top: up ? r.top - 4 : r.bottom + 4, left, up });
+  }
+
+  async function refreshProjectTotal(projectId: string) {
+    const supabase = createClient();
+    const { data } = await supabase.from('projects').select('order_value, order_value_manual, last_updated_at').eq('id', projectId).single();
+    if (data) setProjects((prev) => prev.map((p) => p.id === projectId ? { ...p, ...data } : p));
+  }
+
+  async function toggleQuoteInTotal(projectId: string, quoteId: string, on: boolean) {
+    const supabase = createClient();
+    setQuotes((prev) => prev.map((q) => q.id === quoteId ? { ...q, in_project_total: on } : q));
+    // Optimistic total, so the cell doesn't lag behind the tick.
+    setProjects((prev) => prev.map((p) => {
+      if (p.id !== projectId) return p;
+      const next = quotes.filter((q) => q.project_id === projectId).map((q) => q.id === quoteId ? { ...q, in_project_total: on } : q);
+      return { ...p, order_value: next.some((q) => q.in_project_total) ? markedQuotesTotal(next) : (p.order_value_manual ?? 0) };
+    }));
+    const { error } = await supabase.from('quotes').update({ in_project_total: on }).eq('id', quoteId);
+    if (error) {
+      alert(`השמירה נכשלה: ${error.message}`);
+      await fetchData();
+      return;
+    }
+    await refreshProjectTotal(projectId);
+  }
+
+  async function saveManualTotal(projectId: string, raw: string) {
+    const supabase = createClient();
+    const value = raw.trim() === '' ? null : parseFloat(raw);
+    if (value !== null && isNaN(value)) return;
+    const current = projects.find((p) => p.id === projectId);
+    if ((current?.order_value_manual ?? null) === value) return;
+    const marked = markedCount(projectId) > 0;
+    setProjects((prev) => prev.map((p) => p.id === projectId
+      ? { ...p, order_value_manual: value, order_value: marked ? p.order_value : (value ?? 0) } : p));
+    const { error } = await supabase.from('projects').update({ order_value_manual: value }).eq('id', projectId);
+    if (error) {
+      alert(`השמירה נכשלה: ${error.message}`);
+      await fetchData();
+      return;
+    }
+    await refreshProjectTotal(projectId);
+  }
+
   function startEdit(projectId: string, field: string, currentValue: string) {
     setEditingCell({ id: projectId, field });
     setEditValue(currentValue);
@@ -352,8 +475,6 @@ export default function ProjectsListPage() {
     const updateData: any = {};
     if (field === 'probability_percent') {
       updateData.probability_percent = value ? parseInt(value) : null;
-    } else if (field === 'order_value') {
-      updateData.order_value = value ? parseFloat(value) : null;
     } else if (field === 'order_execution_date') {
       updateData.order_execution_date = value || null;
     } else if (field === 'realization_status') {
@@ -554,17 +675,18 @@ export default function ProjectsListPage() {
                             )}
                           </td>
                           <td className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                            {editingCell?.id === project.id && editingCell?.field === 'order_value' ? (
-                              <input type="number" value={editValue} onChange={(e) => setEditValue(e.target.value)}
-                                onBlur={() => saveInlineEdit(project.id, 'order_value', editValue)}
-                                onKeyDown={(e) => e.key === 'Enter' && saveInlineEdit(project.id, 'order_value', editValue)}
-                                className="w-24 border border-primary rounded px-1 py-0.5 text-sm focus:outline-none" autoFocus dir="ltr" />
-                            ) : (
-                              <span className="font-semibold text-content-strong cursor-pointer hover:text-primary"
-                                onClick={() => startEdit(project.id, 'order_value', String(project.order_value || ''))}>
-                                {formatILS(project.order_value)}
-                              </span>
-                            )}
+                            <button
+                              onClick={(e) => openTotalPicker(project.id, e.currentTarget)}
+                              title={markedCount(project.id) > 0 ? 'סך הפרויקט נקבע לפי הצעות מחיר מסומנות — לחץ לשינוי' : 'לחץ להקלדת סכום או לבחירת הצעות מחיר'}
+                              className="flex items-center gap-1.5 font-semibold text-content-strong hover:text-primary"
+                            >
+                              {formatILS(project.order_value)}
+                              {markedCount(project.id) > 0 && (
+                                <span className="flex items-center gap-0.5 text-[11px] bg-primary-50 text-primary px-1.5 py-0.5 rounded-full font-medium">
+                                  <Icon name="file" size={12} /> {markedCount(project.id)}
+                                </span>
+                              )}
+                            </button>
                           </td>
                           <td className="py-2 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                             {editingCell?.id === project.id && editingCell?.field === 'order_execution_date' ? (
@@ -768,7 +890,16 @@ export default function ProjectsListPage() {
                             {contractorCell(project)}
                             <td className="py-2 px-2 font-semibold text-content-body">{project.name}</td>
                             <td className="py-2 px-2 text-content-muted max-w-[150px] truncate">{project.description || '—'}</td>
-                            <td className="py-2 px-2 whitespace-nowrap text-content-body">{formatILS(project.order_value)}</td>
+                            <td className="py-2 px-2 whitespace-nowrap text-content-body">
+                              <span className="flex items-center gap-1.5">
+                                {formatILS(project.order_value)}
+                                {markedCount(project.id) > 0 && (
+                                  <span title="נקבע לפי הצעות מחיר מסומנות" className="flex items-center gap-0.5 text-[11px] bg-primary-50 text-primary px-1.5 py-0.5 rounded-full font-medium">
+                                    <Icon name="file" size={12} /> {markedCount(project.id)}
+                                  </span>
+                                )}
+                              </span>
+                            </td>
                             <td className="py-2 px-2 text-center whitespace-nowrap text-content-body">
                               {project.order_execution_date ? new Date(project.order_execution_date).toLocaleDateString('he-IL') : '—'}
                             </td>
@@ -804,6 +935,72 @@ export default function ProjectsListPage() {
           )}
         </div>
       </div>
+
+      {/* Project-total picker — typed number, or the quotes that make up סך הפרויקט. */}
+      {totalPicker && (() => {
+        const project = projects.find((p) => p.id === totalPicker.id);
+        if (!project) return null;
+        const list = quotesOf(project.id);
+        const marked = list.filter((q) => q.in_project_total);
+        return (
+          <div
+            data-total-picker
+            onClick={(e) => e.stopPropagation()}
+            style={{ position: 'fixed', left: totalPicker.left, width: 340, ...(totalPicker.up ? { bottom: window.innerHeight - totalPicker.top } : { top: totalPicker.top }) }}
+            className="z-50 bg-white border border-line-subtle rounded-xl shadow-lg p-3 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[13px] font-bold text-content-strong truncate">סך הפרויקט — {project.name}</p>
+              <button onClick={() => setTotalPicker(null)} className="text-neutral-400 hover:text-content-body text-sm leading-none" aria-label="סגור">✕</button>
+            </div>
+
+            <label className="flex items-center gap-2 text-[12px] text-content-muted">
+              <span className="whitespace-nowrap">סכום ידני (₪):</span>
+              <input
+                key={`${project.id}:${project.order_value_manual ?? ''}`}
+                type="number"
+                defaultValue={project.order_value_manual ?? ''}
+                onBlur={(e) => saveManualTotal(project.id, e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+                placeholder="0"
+                dir="ltr"
+                className={`w-full border rounded-lg px-2 py-1 text-sm focus:outline-none focus:border-primary ${marked.length > 0 ? 'border-line-subtle text-neutral-400 line-through' : 'border-line-strong text-content-strong'}`}
+              />
+            </label>
+
+            <div>
+              <p className="text-[12px] font-bold text-content-muted mb-1">הצעות מחיר — סמן מה נכלל בסך הפרויקט</p>
+              {list.length === 0 ? (
+                <p className="text-[12px] text-neutral-400 py-2">אין הצעות מחיר לפרויקט הזה.</p>
+              ) : (
+                <div className="max-h-[220px] overflow-y-auto divide-y divide-line-subtle border border-line-subtle rounded-lg">
+                  {list.map((q) => {
+                    const st = QUOTE_STATUS_CHIP[q.status] || QUOTE_STATUS_CHIP.draft;
+                    return (
+                      <label key={q.id} className={`flex items-center gap-2 px-2 py-1.5 cursor-pointer hover:bg-neutral-50 ${q.in_project_total ? 'bg-primary-50' : ''}`}>
+                        <input type="checkbox" checked={q.in_project_total} onChange={(e) => toggleQuoteInTotal(project.id, q.id, e.target.checked)} className="accent-primary flex-shrink-0" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-[12px] font-mono text-content-body truncate" dir="ltr">{q.quote_number || '—'}</span>
+                          <span className="block text-[11px] text-content-muted truncate">{q.client_name?.trim() || 'ללא לקוח'}</span>
+                        </span>
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-semibold whitespace-nowrap ${st.color}`}>{st.label}</span>
+                        <span className="text-[12px] font-semibold text-content-strong whitespace-nowrap">{formatILS(quoteNetILS(q))}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <p className="text-[11px] text-content-muted leading-snug">
+              {marked.length > 0
+                ? `סך הפרויקט = ${marked.length === 1 ? 'ההצעה המסומנת' : `סכום ${marked.length} ההצעות המסומנות`}: ${formatILS(markedQuotesTotal(list))}. הסכום הידני אינו בשימוש כל עוד יש הצעות מסומנות.`
+                : 'לא סומנו הצעות — סך הפרויקט הוא הסכום הידני.'}
+              {' '}הסכומים לפני מע״מ ואחרי הנחות ההצעה.
+            </p>
+          </div>
+        );
+      })()}
     </div>
   );
 }

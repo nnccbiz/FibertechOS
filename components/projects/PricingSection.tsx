@@ -11,6 +11,7 @@ import { filesFromDrop, materializeFiles, safeExt, EMPTY_DROP_HINT } from '@/lib
 import { isFieldWorksOn } from '@/lib/field-works-terms';
 import { CONTRACT_SECTIONS } from '@/lib/contract-terms';
 import { matchQuoteItems } from '@/lib/spec-library';
+import { markedQuotesTotal } from '@/lib/project-total';
 import CustomerForm from '@/components/customers/CustomerForm';
 import SearchableSelect from '@/components/ui/SearchableSelect';
 import { Modal } from '@/components/ui/Modal';
@@ -270,8 +271,19 @@ const ORDER_STATUS_MAP: Record<string, { label: string; color: string }> = {
   cancelled: { label: 'בוטלה', color: 'bg-danger-soft text-danger' },
 };
 
-export default function PricingSection({ projectId, attachmentVersion = 0, onDocsChanged }: { projectId: string; attachmentVersion?: number; onDocsChanged?: () => void }) {
+export default function PricingSection({ projectId, attachmentVersion = 0, onDocsChanged, onProjectTotalChanged }: { projectId: string; attachmentVersion?: number; onDocsChanged?: () => void; onProjectTotalChanged?: () => void }) {
   const p = usePricing(projectId);
+
+  // The project total (סך הפרויקט) follows the quotes flagged for it. Whenever
+  // the flagged set or its sum changes here (tick, items saved, discount,
+  // signing), tell the page so it re-reads the value the DB trigger computed.
+  const markedSig = `${p.quotes.filter((q: any) => q.in_project_total).length}|${markedQuotesTotal(p.quotes)}`;
+  const prevMarkedSig = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevMarkedSig.current !== null && prevMarkedSig.current !== markedSig) onProjectTotalChanged?.();
+    prevMarkedSig.current = markedSig;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [markedSig]);
 
   // When the parent uploads a new spec/drawing it bumps attachmentVersion;
   // we re-pull projectDrawings so the linking checkboxes show the new file
@@ -1212,6 +1224,12 @@ function QuoteCard({ q, p, onDocsChanged }: { q: any; p: ReturnType<typeof usePr
           <HeaderStatusMenu q={q} p={p} st={st} onReject={() => setShowReject(true)} />
         </div>
         <div className="flex items-center gap-3">
+          {/* Counts toward the project total (סך הפרויקט) — flagged quotes override the typed number. */}
+          <label onClick={(e) => e.stopPropagation()} title="הצעות מסומנות קובעות את סך הפרויקט ודורסות את הסכום הידני"
+            className={`flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full cursor-pointer whitespace-nowrap ${q.in_project_total ? 'bg-primary-50 text-primary font-semibold' : 'text-content-muted hover:bg-neutral-200'}`}>
+            <input type="checkbox" checked={!!q.in_project_total} onChange={(e) => p.setQuoteInProjectTotal(q.id, e.target.checked)} className="accent-primary" />
+            בסך הפרויקט
+          </label>
           <span className="text-sm font-bold text-content-body">{formatCurrency(q.total_amount || 0)}</span>
           <svg className={`w-4 h-4 text-neutral-400 transition-transform ${isExpanded ? 'rotate-180' : ''}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="6 9 12 15 18 9" /></svg>
         </div>
