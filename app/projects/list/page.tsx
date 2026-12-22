@@ -87,6 +87,10 @@ export default function ProjectsListPage() {
   // Project-total picker: which quotes make up סך הפרויקט (they override the typed number).
   const [quotes, setQuotes] = useState<QuoteLite[]>([]);
   const [totalPicker, setTotalPicker] = useState<{ id: string; top: number; left: number; up: boolean } | null>(null);
+  // Winning-contractor cell: the suggestion list (customers + names already used) shown under the input.
+  const [customerNames, setCustomerNames] = useState<string[]>([]);
+  const [contractorList, setContractorList] = useState<{ top: number; left: number; up: boolean } | null>(null);
+  const [contractorTyped, setContractorTyped] = useState(false);
   const [editingCell, setEditingCell] = useState<{ id: string; field: string } | null>(null);
   const [editValue, setEditValue] = useState('');
   const [sortField, setSortField] = useState<string>('last_updated_at');
@@ -138,17 +142,19 @@ export default function ProjectsListPage() {
     const supabase = createClient();
     try {
       setLoading(true);
-      const [projRes, detRes, quoteRes] = await Promise.all([
+      const [projRes, detRes, quoteRes, clientRes] = await Promise.all([
         supabase.from('projects').select('*').order('serial_number', { ascending: true }),
         supabase.from('project_details').select('project_id, delivery_months_list, winning_contractor'),
         supabase.from('quotes')
           .select('id, project_id, quote_number, client_name, status, total_amount, global_discount_pct, discount_amount, currency, fx_rate, in_project_total, created_at')
           .order('created_at', { ascending: false }),
+        supabase.from('clients').select('name').order('name'),
       ]);
 
       if (projRes.data) setProjects(projRes.data);
       if (detRes.data) setProjectDetails(detRes.data);
       if (quoteRes.data) setQuotes(quoteRes.data as QuoteLite[]);
+      if (clientRes.data) setCustomerNames(clientRes.data.map((c: { name: string | null }) => c.name?.trim() || '').filter(Boolean));
     } catch (err) {
       console.error(err);
     } finally {
@@ -166,10 +172,11 @@ export default function ProjectsListPage() {
   // The App Router hydrates `document` itself, so React's stopPropagation does
   // NOT stop this native document listener — a click inside a picker (year tab,
   // month, checkbox) or on a cell that opens one is told apart by `data-picker`.
-  const pickerOpen = !!monthPickerOpen || !!totalPicker;
+  const pickerOpen = !!monthPickerOpen || !!totalPicker || !!contractorList;
   useEffect(() => {
     if (!pickerOpen) return;
-    function close() { setMonthPickerOpen(null); setTotalPicker(null); }
+    // The contractor suggestions are only hidden here — the input itself saves on blur.
+    function close() { setMonthPickerOpen(null); setTotalPicker(null); setContractorList(null); }
     const inPicker = (e: Event) => e.target instanceof Element && !!e.target.closest('[data-picker]');
     function onClick(e: MouseEvent) { if (!inPicker(e)) close(); }
     function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close(); }
@@ -224,12 +231,41 @@ export default function ProjectsListPage() {
   function contractorOf(projectId: string): string {
     return projectDetails.find((d) => d.project_id === projectId)?.winning_contractor?.trim() || '';
   }
-  /** Distinct contractor names already in use — offered as suggestions while typing. */
-  const contractorNames = Array.from(new Set(projectDetails.map((d) => d.winning_contractor?.trim()).filter(Boolean) as string[]))
-    .sort((a, b) => a.localeCompare(b, 'he'));
+  /**
+   * Names offered for the winning contractor: every customer (clients table) plus
+   * any contractor name already typed on a project that is not a customer yet.
+   * Free text is still allowed — the list is a shortcut, not a constraint.
+   */
+  const contractorOptions = (() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const n of [...customerNames, ...projectDetails.map((d) => d.winning_contractor?.trim() || '')]) {
+      const key = n.toLowerCase();
+      if (!n || seen.has(key)) continue;
+      seen.add(key);
+      out.push(n);
+    }
+    return out.sort((a, b) => a.localeCompare(b, 'he'));
+  })();
+
+  function startContractorEdit(projectId: string) {
+    setMonthPickerOpen(null);
+    setTotalPicker(null);
+    setContractorTyped(false);
+    startEdit(projectId, 'winning_contractor', contractorOf(projectId));
+  }
+  // The list is placed from the INPUT once it is on screen — the column widens when
+  // the input replaces the text, so the clicked cell's own rect is already stale.
+  const contractorEditId = editingCell?.field === 'winning_contractor' ? editingCell.id : null;
+  useEffect(() => {
+    if (!contractorEditId) { setContractorList(null); return; }
+    const el = document.querySelector<HTMLElement>('input[data-contractor-input]');
+    if (el) setContractorList(popoverPos(el, 260, 280, true));
+  }, [contractorEditId]);
 
   async function saveContractor(projectId: string, raw: string) {
     setEditingCell(null);
+    setContractorList(null);
     const value = raw.trim() || null;
     if ((value || '') === contractorOf(projectId)) return;
     const supabase = createClient();
@@ -253,20 +289,20 @@ export default function ProjectsListPage() {
     const editing = editingCell?.id === project.id && editingCell?.field === 'winning_contractor';
     const name = contractorOf(project.id);
     return (
-      <td className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+      <td data-picker className="py-2 px-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
         {editing ? (
-          <input type="text" value={editValue} list="winning-contractors" autoFocus
-            onChange={(e) => setEditValue(e.target.value)}
+          <input type="text" data-contractor-input value={editValue} autoFocus autoComplete="off"
+            onChange={(e) => { setEditValue(e.target.value); setContractorTyped(true); if (!contractorList) setContractorList(popoverPos(e.currentTarget, 260, 280, true)); }}
             onBlur={() => saveContractor(project.id, editValue)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') saveContractor(project.id, editValue);
-              else if (e.key === 'Escape') setEditingCell(null);
+              else if (e.key === 'Escape') { setEditingCell(null); setContractorList(null); }
             }}
             placeholder="שם הקבלן"
             className="w-36 border border-primary rounded px-1 py-0.5 text-sm focus:outline-none" />
         ) : (
           <span className={`cursor-pointer hover:text-primary ${name ? 'text-content-body' : 'text-[12px] text-neutral-400'}`}
-            onClick={() => startEdit(project.id, 'winning_contractor', name)}>
+            onClick={() => startContractorEdit(project.id)}>
             {name || '+ הוסף'}
           </span>
         )}
@@ -356,11 +392,12 @@ export default function ProjectsListPage() {
   }
 
   /** Where a fixed popover of the given size goes for the element that opened it (flips up near the bottom). */
-  function popoverPos(el: HTMLElement, width: number, height: number) {
+  function popoverPos(el: HTMLElement, width: number, height: number, alignEnd = false) {
     const r = el.getBoundingClientRect();
     const below = window.innerHeight - r.bottom;
     const up = below < height + 8 && r.top > below;
-    const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8);
+    // alignEnd: line the popover up with the element's right edge (where an RTL cell's text starts).
+    const left = Math.min(Math.max(8, alignEnd ? r.right - width : r.left), window.innerWidth - width - 8);
     return { top: up ? r.top - 4 : r.bottom + 4, left, up };
   }
 
@@ -521,9 +558,6 @@ export default function ProjectsListPage() {
         </header>
 
         <div className="px-4 md:px-6 py-5">
-          <datalist id="winning-contractors">
-            {contractorNames.map((n) => <option key={n} value={n} />)}
-          </datalist>
           {/* Filters row */}
           <div className="flex flex-wrap items-center gap-3 mb-4">
             <input
@@ -905,6 +939,42 @@ export default function ProjectsListPage() {
           )}
         </div>
       </div>
+
+      {/* Winning-contractor suggestions — all customers + names already used; typing narrows the list. */}
+      {contractorList && editingCell?.field === 'winning_contractor' && (() => {
+        const projectId = editingCell.id;
+        const q = contractorTyped ? editValue.trim().toLowerCase() : '';
+        const shown = q ? contractorOptions.filter((n) => n.toLowerCase().includes(q)) : contractorOptions;
+        const current = contractorOf(projectId).toLowerCase();
+        return (
+          <div
+            data-picker
+            // Keep the focus in the input: a blur would save the half-typed text before the click lands.
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => e.stopPropagation()}
+            style={{ position: 'fixed', left: contractorList.left, width: 260, ...(contractorList.up ? { bottom: window.innerHeight - contractorList.top } : { top: contractorList.top }) }}
+            className="z-50 bg-white border border-line-subtle rounded-xl shadow-lg overflow-hidden"
+          >
+            <p className="text-[11px] text-content-muted px-3 py-1.5 border-b border-line-subtle bg-neutral-50">
+              {q ? `${shown.length} מתוך ${contractorOptions.length}` : `${contractorOptions.length} לקוחות וקבלנים`} · אפשר גם להקליד שם חדש
+            </p>
+            <div className="max-h-[240px] overflow-y-auto">
+              {shown.length === 0 ? (
+                <p className="text-[12px] text-neutral-400 px-3 py-2">אין התאמה ברשימה — Enter ישמור את השם כפי שהוקלד.</p>
+              ) : shown.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => saveContractor(projectId, n)}
+                  className={`block w-full text-right text-[13px] px-3 py-1.5 hover:bg-primary-50 hover:text-primary ${n.toLowerCase() === current ? 'bg-primary-50 text-primary font-semibold' : 'text-content-body'}`}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Delivery-month picker — year tabs (a dot marks a year that already holds months) + that year's months. */}
       {monthPickerOpen && (() => {
