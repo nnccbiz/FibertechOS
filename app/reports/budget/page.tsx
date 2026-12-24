@@ -23,6 +23,8 @@ import {
   type BudgetSnapshot,
   buildBudgetReport,
   budgetReportTitle,
+  compareBudgetSnapshots,
+  pickBudgetBaseline,
   defaultBudgetYear,
   nextBudgetWeek,
   parseDeliveryMonths,
@@ -67,6 +69,8 @@ export default function BudgetReportPage() {
   const [extraIds, setExtraIds] = useState<Set<string>>(new Set());
   const [extrasTouched, setExtrasTouched] = useState(false);
   const [viewingId, setViewingId] = useState<string | null>(null);
+  /** 'auto' = last month's report (see pickBudgetBaseline), 'none', or a saved report id. */
+  const [baselineId, setBaselineId] = useState<string>('auto');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
   const [saving, setSaving] = useState(false);
@@ -131,9 +135,19 @@ export default function BudgetReportPage() {
   const shownWeek = viewing ? viewing.week_number : week || '—';
   const shownDate = viewing ? viewing.created_at : new Date().toISOString();
 
+  // What the shown report is compared with: any report saved before it.
+  const earlierReports = yearReports.filter((r) => r.id !== viewing?.id && new Date(r.created_at).getTime() < new Date(shownDate).getTime());
+  const autoBaseline = pickBudgetBaseline(earlierReports, new Date(shownDate));
+  const baseline = baselineId === 'none' ? null
+    : baselineId === 'auto' ? autoBaseline
+    : earlierReports.find((r) => r.id === baselineId) || autoBaseline;
+  const reportLabel = (r: SavedReport) => `דוח שבוע ${r.week_number} מיום ${new Date(r.created_at).toLocaleDateString('he-IL')}`;
+  const comparison = baseline ? compareBudgetSnapshots(baseline.snapshot, shown) : null;
+
   function changeYear(y: number) {
     setYear(y);
     setViewingId(null);
+    setBaselineId('auto');
     setWeekTouched(false);
     setExtrasTouched(false);
   }
@@ -228,6 +242,19 @@ export default function BudgetReportPage() {
             className="block mt-1 w-24 border border-line-strong rounded-md px-3 py-2 text-sm text-content-strong disabled:bg-neutral-100"
           />
         </label>
+        <label className="text-[12px] text-content-muted font-semibold">
+          השוואה מול
+          <select
+            value={baselineId !== 'auto' && baselineId !== 'none' && !earlierReports.some((r) => r.id === baselineId) ? 'auto' : baselineId}
+            onChange={(e) => setBaselineId(e.target.value)}
+            disabled={earlierReports.length === 0}
+            className="block mt-1 border border-line-strong rounded-md px-3 py-2 text-sm text-content-strong bg-white disabled:bg-neutral-100 disabled:text-content-muted"
+          >
+            <option value="auto">{earlierReports.length === 0 ? 'אין דוח קודם' : `חודש שעבר${autoBaseline ? ` — שבוע ${autoBaseline.week_number}` : ''}`}</option>
+            {[...earlierReports].reverse().map((r) => <option key={r.id} value={r.id}>{reportLabel(r)}</option>)}
+            <option value="none">ללא השוואה</option>
+          </select>
+        </label>
         {!viewing && (
           <Button variant="secondary" onClick={() => setPickerOpen(true)}>
             + הוסף עבודות{live.snapshot.extra.length > 0 ? ` (${live.snapshot.extra.length})` : ''}
@@ -282,7 +309,10 @@ export default function BudgetReportPage() {
       {/* The report itself — also the PDF source */}
       <div className="overflow-x-auto pb-2">
         <div ref={docRef} style={{ minWidth: 1123 }}>
-          <BudgetReportDocument snapshot={shown} week={shownWeek} date={shownDate} />
+          <BudgetReportDocument
+            snapshot={shown} week={shownWeek} date={shownDate}
+            comparison={comparison} comparisonLabel={baseline ? reportLabel(baseline) : ''}
+          />
         </div>
       </div>
 

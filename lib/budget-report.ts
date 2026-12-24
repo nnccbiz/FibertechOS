@@ -14,11 +14,18 @@
 //  - Any other active project delivering that year can be added by hand; those
 //    are listed in a separate table after the main one, never mixed into it.
 //  - Archived projects (הסתיים / בוטל) never appear.
+//  - Nothing is picked by hand in the main table: a project enters or leaves it
+//    by itself the moment its status / probability / delivery months change.
+//  - Every report is compared with an earlier saved one (by default the last
+//    report of the previous calendar month): the earlier totals are always
+//    shown, changed or not, followed by the jobs that were added, dropped or
+//    changed (`compareBudgetSnapshots`).
 
 export const BUDGET_REPORT_OWNER = 'נתנאל קופר';
 export const BUDGET_TERMINAL_STATUSES = ['הסתיים', 'בוטל'];
 export const BUDGET_ORDER_STATUS = 'הזמנה';
 export const BUDGET_HIGH_STATUS = 'גבוהה';
+export const BUDGET_MONTHS_SHORT = ['ינו׳', 'פבר׳', 'מרץ', 'אפר׳', 'מאי', 'יוני', 'יולי', 'אוג׳', 'ספט׳', 'אוק׳', 'נוב׳', 'דצמ׳'];
 
 export interface BudgetProjectInput {
   id: string;
@@ -203,4 +210,113 @@ export function nextBudgetWeek(saved: { week_number: number }[]): number {
 
 export function budgetReportTitle(week: number | string): string {
   return `דוח שבועי מס׳ ${week} · תקציב פיברטק תשתיות · ${BUDGET_REPORT_OWNER}`;
+}
+
+// ── Comparison with an earlier saved report ──────────────────────────────
+
+export interface BudgetChange {
+  project_id: string;
+  name: string;
+  kind: 'added' | 'removed' | 'changed';
+  /** The job's part of the budget year in the earlier report / now (0 when absent). */
+  prev_total: number;
+  total: number;
+  /** Hebrew, ready to print — what exactly moved. */
+  details: string[];
+}
+
+export interface BudgetComparison {
+  prevMainTotal: number;
+  mainTotal: number;
+  prevExtraTotal: number;
+  extraTotal: number;
+  /** Main-table month totals, earlier report / now. */
+  prevMonths: number[];
+  months: number[];
+  /** Main-table changes: added first, then changed, then removed. */
+  changes: BudgetChange[];
+}
+
+/** `[2,3,4,8]` (0-based months) → "מרץ–מאי, ספט׳". */
+export function formatMonthSpan(months: number[]): string {
+  const idx = months.map((v, i) => (v > 0 ? i : -1)).filter((i) => i >= 0);
+  if (idx.length === 0) return '—';
+  const parts: string[] = [];
+  let start = idx[0];
+  for (let k = 1; k <= idx.length; k++) {
+    if (k < idx.length && idx[k] === idx[k - 1] + 1) continue;
+    const end = idx[k - 1];
+    parts.push(start === end ? BUDGET_MONTHS_SHORT[start] : `${BUDGET_MONTHS_SHORT[start]}–${BUDGET_MONTHS_SHORT[end]}`);
+    if (k < idx.length) start = idx[k];
+  }
+  return parts.join(', ');
+}
+
+const thousands = (v: number) => formatThousands(v) || '0';
+
+/**
+ * What moved in the main table between an earlier report and this one. A job
+ * counts as changed when its part of the year, its delivery months or its
+ * status differ (amounts compared to the shekel, so float noise is ignored).
+ */
+export function compareBudgetSnapshots(prev: BudgetSnapshot, cur: BudgetSnapshot): BudgetComparison {
+  const prevMain = new Map(prev.main.map((r) => [r.project_id, r]));
+  const curMain = new Map(cur.main.map((r) => [r.project_id, r]));
+  const prevExtra = new Set(prev.extra.map((r) => r.project_id));
+  const curExtra = new Set(cur.extra.map((r) => r.project_id));
+  const added: BudgetChange[] = [];
+  const changed: BudgetChange[] = [];
+  const removed: BudgetChange[] = [];
+
+  for (const r of cur.main) {
+    const before = prevMain.get(r.project_id);
+    if (!before) {
+      added.push({
+        project_id: r.project_id, name: r.name, kind: 'added', prev_total: 0, total: r.total,
+        details: [`${r.status}${r.status === BUDGET_ORDER_STATUS ? '' : ` ${r.probability}%`}`, `אספקה: ${formatMonthSpan(r.months)}`,
+          ...(prevExtra.has(r.project_id) ? ['עלתה מ״עבודות נוספות״'] : [])],
+      });
+      continue;
+    }
+    const details: string[] = [];
+    if (Math.round(before.total) !== Math.round(r.total)) details.push(`צפי ${cur.year}: ${thousands(before.total)} ← ${thousands(r.total)}`);
+    if (Math.round(before.order_value) !== Math.round(r.order_value)) details.push(`סך הפרויקט: ${thousands(before.order_value)} ← ${thousands(r.order_value)}`);
+    const spanBefore = formatMonthSpan(before.months);
+    const spanNow = formatMonthSpan(r.months);
+    if (spanBefore !== spanNow) details.push(`אספקה: ${spanBefore} ← ${spanNow}`);
+    if (before.status !== r.status) details.push(`סטטוס: ${before.status || '—'} ← ${r.status || '—'}`);
+    if (details.length) changed.push({ project_id: r.project_id, name: r.name, kind: 'changed', prev_total: before.total, total: r.total, details });
+  }
+  for (const r of prev.main) {
+    if (curMain.has(r.project_id)) continue;
+    removed.push({
+      project_id: r.project_id, name: r.name, kind: 'removed', prev_total: r.total, total: 0,
+      details: [curExtra.has(r.project_id) ? 'ירדה ל״עבודות נוספות״' : `כבר לא הזמנה / גבוהה 100% עם אספקה ב-${cur.year}`],
+    });
+  }
+
+  return {
+    prevMainTotal: budgetSum(prev.main.map((r) => r.total)),
+    mainTotal: budgetSum(cur.main.map((r) => r.total)),
+    prevExtraTotal: budgetSum(prev.extra.map((r) => r.total)),
+    extraTotal: budgetSum(cur.extra.map((r) => r.total)),
+    prevMonths: budgetMonthTotals(prev.main),
+    months: budgetMonthTotals(cur.main),
+    changes: [...added, ...changed, ...removed],
+  };
+}
+
+/**
+ * The report a given moment is compared with: the latest one saved in an
+ * earlier calendar month ("last month's report"); until such a report exists,
+ * simply the latest earlier one. Null when nothing was saved before `at`.
+ */
+export function pickBudgetBaseline<T extends { created_at: string }>(reports: T[], at: Date): T | null {
+  const earlier = reports
+    .filter((r) => new Date(r.created_at).getTime() < at.getTime())
+    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  if (earlier.length === 0) return null;
+  const monthKey = (d: Date) => d.getFullYear() * 12 + d.getMonth();
+  const beforeThisMonth = earlier.filter((r) => monthKey(new Date(r.created_at)) < monthKey(at));
+  return (beforeThisMonth.length ? beforeThisMonth : earlier).slice(-1)[0];
 }

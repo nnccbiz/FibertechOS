@@ -14,8 +14,11 @@
  * measuring is needed: `paginate` packs rows into pages by unit counts.
  */
 import {
+  type BudgetChange,
+  type BudgetComparison,
   type BudgetRow,
   type BudgetSnapshot,
+  BUDGET_MONTHS_SHORT,
   BUDGET_ORDER_STATUS,
   budgetCumulative,
   budgetMonthTotals,
@@ -27,7 +30,7 @@ import { formatILS } from '@/lib/revenue';
 
 const PAGE_W = 1123;
 const PAGE_H = 794;
-const MONTHS_SHORT = ['ינו׳', 'פבר׳', 'מרץ', 'אפר׳', 'מאי', 'יוני', 'יולי', 'אוג׳', 'ספט׳', 'אוק׳', 'נוב׳', 'דצמ׳'];
+const MONTHS_SHORT = BUDGET_MONTHS_SHORT;
 
 // Page capacity in row units (one row = 24px), measured against the rendered
 // page: 592px are free under the first page's summary strip, 667px on the rest.
@@ -37,15 +40,19 @@ const U_HEADER = 2.6; // top margin + section title + column headers (62px)
 const U_TOTALS = 2;   // monthly total + cumulative
 const U_GAP = 0;
 const U_GRAND = 2.5;  // top margin + the two grand-total rows
+const U_COMPARE = 6;  // top margin + title + totals line + the three month rows
+const U_CHANGE = 0.8; // one line of the changes list (19px)
 
 type Section = 'main' | 'extra';
 interface Segment { section: Section; rows: BudgetRow[]; offset: number; totals: boolean; continued: boolean }
-interface Page { segments: Segment[]; grand: boolean }
+/** The comparison block on a page: its totals table (first chunk only) + a slice of the changes list. */
+interface CompareChunk { table: boolean; changes: BudgetChange[] }
+interface Page { segments: Segment[]; grand: boolean; compare: CompareChunk | null }
 
-function paginate(snapshot: BudgetSnapshot): Page[] {
-  const pages: Page[] = [{ segments: [], grand: false }];
+function paginate(snapshot: BudgetSnapshot, comparison: BudgetComparison | null): Page[] {
+  const pages: Page[] = [{ segments: [], grand: false, compare: null }];
   let cap = UNITS_FIRST;
-  const newPage = () => { pages.push({ segments: [], grand: false }); cap = UNITS_NEXT; };
+  const newPage = () => { pages.push({ segments: [], grand: false, compare: null }); cap = UNITS_NEXT; };
   const sections: [Section, BudgetRow[]][] = [['main', snapshot.main]];
   if (snapshot.extra.length) sections.push(['extra', snapshot.extra]);
 
@@ -65,6 +72,22 @@ function paginate(snapshot: BudgetSnapshot): Page[] {
   if (snapshot.extra.length) {
     if (cap < U_GRAND) newPage();
     pages[pages.length - 1].grand = true;
+    cap -= U_GRAND;
+  }
+  if (comparison) {
+    // The totals table + at least one line stay together; a long list of
+    // changes runs on to further pages.
+    if (cap < U_COMPARE + U_CHANGE * 2) newPage();
+    cap -= U_COMPARE;
+    let rest = comparison.changes;
+    let first = true;
+    do {
+      const n = Math.max(1, Math.floor(cap / U_CHANGE));
+      pages[pages.length - 1].compare = { table: first, changes: rest.slice(0, n) };
+      rest = rest.slice(n);
+      first = false;
+      if (rest.length) { newPage(); cap -= 1.5; }
+    } while (rest.length);
   }
   return pages;
 }
@@ -175,13 +198,93 @@ function SegmentTable({ segment, allRows, year }: { segment: Segment; allRows: B
   );
 }
 
-export default function BudgetReportDocument({ snapshot, week, date }: {
+const CHANGE_LABEL: Record<BudgetChange['kind'], { text: string; cls: string }> = {
+  added: { text: 'נוספה', cls: 'bg-success-soft text-success' },
+  changed: { text: 'עודכנה', cls: 'bg-azure-100 text-azure-600' },
+  removed: { text: 'ירדה', cls: 'bg-danger-soft text-danger' },
+};
+
+/** "+1,235" / "−300" / "ללא שינוי" — thousands of ₪. */
+function deltaText(delta: number): string {
+  if (Math.round(delta) === 0) return 'ללא שינוי';
+  return `${delta > 0 ? '+' : '−'}${formatThousands(Math.abs(delta))}`;
+}
+const deltaClass = (delta: number) => (Math.round(delta) === 0 ? 'text-content-muted' : delta > 0 ? 'text-success' : 'text-danger');
+
+function CompareBlock({ chunk, comparison, label, hasExtras }: { chunk: CompareChunk; comparison: BudgetComparison; label: string; hasExtras: boolean }) {
+  const c = comparison;
+  const delta = c.mainTotal - c.prevMainTotal;
+  return (
+    <div className="mt-2.5">
+      <p className="h-[22px] text-[12px] font-bold text-primary flex items-center gap-2">
+        <span className="inline-block w-[3px] h-3.5 bg-primary" />
+        שינויים מול {label}
+        {!chunk.table && <span className="font-normal text-content-muted">(המשך)</span>}
+      </p>
+      {chunk.table && (
+        <>
+          <p className="h-6 text-[11px] text-content-body flex items-center gap-4">
+            <span>סה״כ בדוח הקודם: <b className="font-mono" dir="ltr">{formatILS(Math.round(c.prevMainTotal)) || '0 ₪'}</b></span>
+            <span>סה״כ נוכחי: <b className="font-mono" dir="ltr">{formatILS(Math.round(c.mainTotal)) || '0 ₪'}</b></span>
+            <span>שינוי: <b className={`font-mono ${deltaClass(delta)}`} dir="ltr">{Math.round(delta) === 0 ? 'ללא שינוי' : `${delta > 0 ? '+' : '−'}${formatILS(Math.round(Math.abs(delta)))}`}</b></span>
+            {(hasExtras || c.prevExtraTotal > 0) && (
+              <span className="text-content-muted">עבודות נוספות: <span className="font-mono" dir="ltr">{formatILS(Math.round(c.prevExtraTotal)) || '0 ₪'}</span> ← <span className="font-mono" dir="ltr">{formatILS(Math.round(c.extraTotal)) || '0 ₪'}</span></span>
+            )}
+          </p>
+          <table className="w-full table-fixed border-collapse">
+            <Cols />
+            <tbody>
+              <tr className="text-content-body">
+                <td className={cellBase} colSpan={6}>דוח קודם — סה״כ צפי לחודש</td>
+                {c.prevMonths.map((v, i) => <td key={i} className={numCell} dir="ltr">{formatThousands(v) || '—'}</td>)}
+                <td className={`${numCell} font-bold`} dir="ltr">{formatThousands(c.prevMainTotal) || '0'}</td>
+              </tr>
+              <tr className="bg-primary-50 font-bold text-content-strong">
+                <td className={cellBase} colSpan={6}>דוח נוכחי — סה״כ צפי לחודש</td>
+                {c.months.map((v, i) => <td key={i} className={numCell} dir="ltr">{formatThousands(v) || '—'}</td>)}
+                <td className={`${numCell} bg-primary text-white`} dir="ltr">{formatThousands(c.mainTotal) || '0'}</td>
+              </tr>
+              <tr>
+                <td className={cellBase} colSpan={6}>שינוי</td>
+                {c.months.map((v, i) => {
+                  const d = v - c.prevMonths[i];
+                  return <td key={i} className={`${numCell} ${deltaClass(d)} ${Math.round(d) === 0 ? '' : 'font-bold'}`} dir="ltr">{Math.round(d) === 0 ? '—' : deltaText(d)}</td>;
+                })}
+                <td className={`${numCell} font-bold ${deltaClass(delta)}`} dir="ltr">{deltaText(delta)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </>
+      )}
+      <div className="mt-1.5">
+        {c.changes.length === 0 && <p className="h-[19px] text-[11px] text-content-muted">אין שינוי בעבודות מאז הדוח הקודם.</p>}
+        {chunk.changes.map((ch) => {
+          const d = ch.total - ch.prev_total;
+          return (
+            <p key={ch.project_id} className="h-[19px] text-[11px] text-content-body flex items-center gap-2 whitespace-nowrap overflow-hidden">
+              <span className={`inline-block w-11 text-center py-[2px] rounded-pill text-[9.5px] font-semibold ${CHANGE_LABEL[ch.kind].cls}`}>{CHANGE_LABEL[ch.kind].text}</span>
+              <b className="text-content-strong">{ch.name}</b>
+              <span className={`font-mono font-bold ${deltaClass(d)}`} dir="ltr">{Math.round(d) === 0 ? '' : deltaText(d)}</span>
+              <span className="text-content-muted">{ch.details.join(' · ')}</span>
+            </p>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export default function BudgetReportDocument({ snapshot, week, date, comparison = null, comparisonLabel = '' }: {
   snapshot: BudgetSnapshot;
   week: number | string;
   /** The date printed on the report — when it was saved, or today for the live one. */
   date: string;
+  /** Changes since an earlier saved report (`compareBudgetSnapshots`), printed after the tables. */
+  comparison?: BudgetComparison | null;
+  /** How that earlier report is named in print, e.g. "דוח שבוע 3 מיום 27.11.2026". */
+  comparisonLabel?: string;
 }) {
-  const pages = paginate(snapshot);
+  const pages = paginate(snapshot, comparison);
   const mainTotal = budgetSum(snapshot.main.map((r) => r.total));
   const ordersTotal = budgetSum(snapshot.main.filter((r) => r.status === BUDGET_ORDER_STATUS).map((r) => r.total));
   const extraTotal = budgetSum(snapshot.extra.map((r) => r.total));
@@ -253,6 +356,10 @@ export default function BudgetReportDocument({ snapshot, week, date }: {
                 </tbody>
               </table>
             </div>
+          )}
+
+          {page.compare && comparison && (
+            <CompareBlock chunk={page.compare} comparison={comparison} label={comparisonLabel} hasExtras={snapshot.extra.length > 0} />
           )}
 
           <div className="mt-auto pt-2 flex justify-between text-[9px] text-neutral-400">
