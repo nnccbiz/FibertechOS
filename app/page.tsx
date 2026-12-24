@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { formatILS, MONTH_NAMES } from '@/lib/revenue';
 import KpiCard from '@/components/dashboard/KpiCard';
@@ -509,6 +510,13 @@ export default function DashboardPage() {
               <Icon name="reports" size={20} />
               <span>יצירת דוחות</span>
             </button>
+            <Link
+              href="/reports/budget"
+              className="flex items-center gap-2 bg-white border border-line-subtle text-content-body text-lg font-medium px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors"
+            >
+              <Icon name="calendar" size={20} />
+              <span>דוח תקציב שבועי</span>
+            </Link>
           </div>
 
           {/* KPI Cards */}
