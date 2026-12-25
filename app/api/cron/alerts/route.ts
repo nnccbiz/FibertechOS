@@ -20,6 +20,10 @@
  *   9c. billing trigger — delivery: certificate signed, no invoice yet (goods
  *       detail from the certificate's items snapshot)
  *   10. supplier payment due within 7d (one-shot) / overdue (weekly escalation)
+ *   11. weekly budget report — every Friday the report of the budget year is
+ *       built and saved as the next week number (budget_reports), with an alert.
+ *       Skipped when a report was already saved since Sunday (the week's report
+ *       was produced by hand).
  *
  * Runs with the service-role admin client (it writes alerts across modules and
  * is not a model-driven write). Protected by CRON_SECRET: Vercel automatically
@@ -34,6 +38,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/server';
 import { effectiveBillingAnchor, effectiveAdvancePct, summarizeGoods } from '@/lib/billing';
+import { buildBudgetReport, budgetReportTitle, budgetSum, defaultBudgetYear, nextBudgetWeek } from '@/lib/budget-report';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -385,6 +390,54 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // Rule 11 — weekly budget report, saved every Friday (the cron runs at 04:00
+  // UTC = Friday morning in Israel). A failure here must not stop the alerts.
+  let budgetReport: string | null = null;
+  if (now.getUTCDay() === 5) {
+    try {
+      const year = defaultBudgetYear(now);
+      const { data: saved, error: savedErr } = await admin
+        .from('budget_reports')
+        .select('week_number, extra_project_ids, created_at')
+        .eq('year', year)
+        .order('week_number', { ascending: true });
+      if (savedErr) throw savedErr;
+      const sunday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 5));
+      const savedThisWeek = (saved || []).some((r: any) => new Date(r.created_at) >= sunday);
+      if (savedThisWeek) {
+        budgetReport = 'skipped: already saved this week';
+      } else {
+        const [{ data: projs }, { data: dets }] = await Promise.all([
+          admin.from('projects').select('id, name, developer_name, realization_status, probability_percent, order_value'),
+          admin.from('project_details').select('project_id, delivery_months_list, winning_contractor'),
+        ]);
+        const latest = (saved || [])[(saved || []).length - 1];
+        const { snapshot } = buildBudgetReport({
+          projects: projs || [], details: dets || [], year, extraIds: latest?.extra_project_ids || [], now,
+        });
+        const week = nextBudgetWeek(saved || []);
+        const { error: insErr } = await admin.from('budget_reports').insert({
+          year,
+          week_number: week,
+          title: budgetReportTitle(week),
+          extra_project_ids: snapshot.extra.map((r) => r.project_id),
+          snapshot,
+          auto_generated: true,
+        });
+        if (insErr) throw insErr;
+        const total = Math.round(budgetSum(snapshot.main.map((r) => r.total)));
+        candidates.push({
+          type: `cron:budget_report:${year}:w${week}`,
+          project_id: null,
+          message: `📊 דוח תקציב שבועי מס׳ ${week} לשנת ${year} נשמר: ${snapshot.main.length} עבודות (הזמנות וגבוהה 100%), צפי ${total.toLocaleString('he-IL')} ₪${snapshot.extra.length ? ` + ${snapshot.extra.length} עבודות נוספות` : ''} (/reports/budget).`,
+        });
+        budgetReport = `saved: ${year} week ${week}`;
+      }
+    } catch (err: any) {
+      budgetReport = `failed: ${err?.message || err}`;
+    }
+  }
+
   // De-dup against every cron alert ever created (resolved or not).
   const { data: existingRows } = await admin.from('alerts').select('type').like('type', 'cron:%');
   const seen = new Set((existingRows || []).map((a: any) => a.type));
@@ -405,5 +458,5 @@ export async function GET(req: NextRequest) {
     return acc;
   }, {});
 
-  return NextResponse.json({ ok: true, expired: expiredCount, scanned: candidates.length, created, byRule });
+  return NextResponse.json({ ok: true, expired: expiredCount, scanned: candidates.length, created, byRule, budgetReport });
 }

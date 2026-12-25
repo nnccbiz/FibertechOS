@@ -548,6 +548,12 @@ export default function ProjectsListPage() {
                 ← דשבורד
               </button>
               <button
+                onClick={() => router.push('/reports/budget')}
+                className="text-sm bg-white border border-line-subtle text-content-body px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors font-medium"
+              >
+                דוח תקציב שבועי
+              </button>
+              <button
                 onClick={() => router.push('/projects/new')}
                 className="text-sm bg-primary text-white px-4 py-2.5 rounded-lg hover:bg-primary-700 transition-colors font-medium"
               >
