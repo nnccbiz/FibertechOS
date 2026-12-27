@@ -535,15 +535,15 @@ export default function ProjectsListPage() {
       <div className="flex-1">
         {/* Header */}
         <header className="bg-white border-b border-line-subtle px-5 py-4 sticky top-0 z-30">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <div>
               <h1 className="text-2xl font-bold text-content-strong"><Icon name="projects" size={24} /> פרויקטים</h1>
               <p className="text-[13px] text-neutral-400">{filtered.length} פרויקטים | {totalLabel}: {formatILS(totalValue)}</p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 sm:gap-3 whitespace-nowrap">
               <button
                 onClick={() => router.push('/')}
-                className="text-sm text-content-muted hover:text-content-body px-3 py-2"
+                className="text-sm text-content-muted hover:text-content-body px-2 sm:px-3 py-2"
               >
                 ← דשבורד
               </button>
