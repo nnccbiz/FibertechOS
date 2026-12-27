@@ -487,32 +487,32 @@ export default function DashboardPage() {
             </div>
           )}
 
-          {/* Action buttons */}
-          <div className="flex gap-3 mb-5 animate-fade-in-up">
+          {/* Action buttons — a 2×2 grid on a phone (one row cut the last button off screen), one row from sm up */}
+          <div className="grid grid-cols-2 gap-2.5 sm:flex sm:gap-3 mb-5 animate-fade-in-up">
             <button
               onClick={() => router.push('/projects/new')}
-              className="flex items-center gap-2 bg-primary text-white text-lg font-medium px-4 py-2.5 rounded-lg hover:bg-primary-700 transition-colors"
+              className="flex items-center justify-center sm:justify-start gap-2 bg-primary text-white text-base sm:text-lg font-medium px-3 sm:px-4 py-2.5 rounded-lg hover:bg-primary-700 transition-colors"
             >
               <Icon name="add" size={20} />
               <span>פרויקט חדש</span>
             </button>
             <button
               onClick={openQuickUpdate}
-              className="flex items-center gap-2 bg-white border border-line-subtle text-content-body text-lg font-medium px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors"
+              className="flex items-center justify-center sm:justify-start gap-2 bg-white border border-line-subtle text-content-body text-base sm:text-lg font-medium px-3 sm:px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors"
             >
               <Icon name="note" size={20} />
               <span>עדכון פרויקט</span>
             </button>
             <button
               onClick={openReport}
-              className="flex items-center gap-2 bg-white border border-line-subtle text-content-body text-lg font-medium px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors"
+              className="flex items-center justify-center sm:justify-start gap-2 bg-white border border-line-subtle text-content-body text-base sm:text-lg font-medium px-3 sm:px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors"
             >
               <Icon name="reports" size={20} />
               <span>יצירת דוחות</span>
             </button>
             <Link
               href="/reports/budget"
-              className="flex items-center gap-2 bg-white border border-line-subtle text-content-body text-lg font-medium px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors"
+              className="flex items-center justify-center sm:justify-start gap-2 bg-white border border-line-subtle text-content-body text-base sm:text-lg font-medium px-3 sm:px-4 py-2.5 rounded-lg hover:bg-neutral-50 transition-colors"
             >
               <Icon name="calendar" size={20} />
               <span>דוח תקציב שבועי</span>
